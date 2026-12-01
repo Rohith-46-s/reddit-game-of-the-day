@@ -8,18 +8,37 @@ body {
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 100dvh;
+  width: 100vw;
+  height: 100dvh;
 }
 
 #app {
   width: 100%;
-  height: 100dvh;
+  height: 100%;
+  max-width: 100vw;
+  max-height: 100dvh;
   overflow: hidden;
+  display: flex;
+  justify-content: center;
+  align-items: center;
 }
 
 #game-container {
   width: 100%;
   height: 100%;
   touch-action: none;
+  display: flex;
+  justify-content: center;
+  align-items: center;
 }
 
-canvas { display: block; touch-action: none; }
+canvas {
+  display: block;
+  touch-action: none;
+  max-width: 100vw;
+  max-height: 100dvh;
+}

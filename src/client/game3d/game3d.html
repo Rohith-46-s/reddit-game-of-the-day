@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="stylesheet" href="game3d.css" />
+    <meta name="theme-color" content="#0a1120" />
+    <title>MINE-COASTER: REDSTONE RAILS — Crystal Canyon</title>
+  </head>
+
+  <body>
+    <div id="app">
+      <div id="game-container"></div>
+      <div id="ui-overlay">
+        <div id="hud">
+          <div class="hud-item" id="hud-distance">Crystal Canyon · Home Base</div>
+          <div class="hud-item" id="hud-status"></div>
+        </div>
+        <div id="controls-hint">WASD to move • Shift to run • Space to jump • E to interact • Mouse to look</div>
+      </div>
+
+      <div id="joystick">
+        <div class="joystick-base"></div>
+        <div class="joystick-knob" id="joystick-knob"></div>
+      </div>
+
+      <div id="action-buttons">
+        <div class="action-btn" id="btn-interact">E</div>
+      </div>
+
+      <script type="module" src="core.ts"></script>
+    </div>
+  </body>
+</html>

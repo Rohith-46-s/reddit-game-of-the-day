@@ -1,6 +1,6 @@
 {
   "$schema": "https://developers.reddit.com/schema/config-file.v1.json",
-  "name": "mine-coaster-redstone-rails",
+  "name": "mine-coaster",
   "post": {
     "dir": "dist/client",
     "entrypoints": {
@@ -9,6 +9,9 @@
       },
       "game": {
         "entry": "game.html"
+      },
+      "game3d": {
+        "entry": "game3d/game3d.html"
       }
     }
   },
@@ -30,5 +33,8 @@
   "scripts": {
     "build": "vite build",
     "dev": "vite build --watch"
+  },
+  "dev": {
+    "subreddit": "mine_coaster_dev"
   }
 }
