@@ -19,16 +19,26 @@
     "dir": "dist/server",
     "entry": "index.cjs"
   },
+  "permissions": {
+    "redis": true,
+    "reddit": {
+      "enable": true,
+      "scope": "user"
+    }
+  },
   "menu": {
     "items": [
       {
-        "label": "Create a new post",
-        "description": "Launch a daily Canyon Run",
+        "label": "Post Today's Canyon Run",
+        "description": "Launch today's seeded Redstone Rails daily expedition post",
         "location": "subreddit",
         "forUserType": "moderator",
         "endpoint": "/internal/menu/post-create"
       }
     ]
+  },
+  "triggers": {
+    "onAppInstall": "/internal/triggers/on-app-install"
   },
   "scripts": {
     "build": "vite build",
