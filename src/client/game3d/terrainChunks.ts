@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
+  type BiomeWeights,
+  type TerrainBiomeId,
   evaluateBiomeWeightsAtDistance,
   evaluateTracksideTerrain,
   hashCoords2D,
@@ -222,6 +224,7 @@ export class TerrainCorridorManager {
   private readonly magmaInst: THREE.InstancedMesh;
 
   private lastSignature = '';
+  private lastForcedBiome: TerrainBiomeId | undefined = undefined;
 
   constructor(
     textures?: PbrTextureBank,
@@ -449,6 +452,7 @@ export class TerrainCorridorManager {
 
   public reset(): void {
     this.lastSignature = '';
+    this.lastForcedBiome = undefined;
     for (const slot of this.pool) {
       slot.assignedChunkIndex = -1;
       slot.endDist = -Infinity;
@@ -469,8 +473,21 @@ export class TerrainCorridorManager {
     }
   }
 
-  public syncChunks(chunks: readonly TrackChunk[], seedNum: number, playerDist = -Infinity): void {
-    const signature = chunks.map((c) => c.index).join(',');
+  public syncChunks(
+    chunks: readonly TrackChunk[],
+    seedNum: number,
+    playerDist = -Infinity,
+    forcedBiome?: TerrainBiomeId,
+  ): void {
+    const signature = `${forcedBiome ?? 'auto'}:${chunks.map((c) => c.index).join(',')}`;
+    if (forcedBiome !== this.lastForcedBiome) {
+      this.lastForcedBiome = forcedBiome;
+      for (const slot of this.pool) {
+        slot.assignedChunkIndex = -1;
+        slot.endDist = -Infinity;
+        slot.mesh.visible = false;
+      }
+    }
     if (signature !== this.lastSignature) {
       this.lastSignature = signature;
       const activeSet = new Set<number>(chunks.map((c) => c.index));
@@ -492,13 +509,13 @@ export class TerrainCorridorManager {
           if (slot) {
             slot.assignedChunkIndex = chunk.index;
             slot.endDist = chunk.endDist;
-            this.populateSlotGeometry(slot, chunk, seedNum);
+            this.populateSlotGeometry(slot, chunk, seedNum, forcedBiome);
           }
         }
       }
 
       // 3. Rebuild global pooled biome landmarks across active outdoor chunks
-      this.rebuildLandmarks(chunks, seedNum);
+      this.rebuildLandmarks(chunks, seedNum, forcedBiome);
     }
 
     for (const slot of this.pool) {
@@ -510,7 +527,12 @@ export class TerrainCorridorManager {
     }
   }
 
-  private populateSlotGeometry(slot: TerrainChunkSlot, chunk: TrackChunk, seedNum: number): void {
+  private populateSlotGeometry(
+    slot: TerrainChunkSlot,
+    chunk: TrackChunk,
+    seedNum: number,
+    forcedBiome?: TerrainBiomeId,
+  ): void {
     const { curve, startDist, length, type, isWater, isTunnel } = chunk;
     const isBridge = type === 'bridge';
     const isChunkZero = chunk.index === 0;
@@ -525,7 +547,9 @@ export class TerrainCorridorManager {
       // Chunk 0 overlaps Home Base ground up to ~44 m; build only a tucked transition skirt (u = 0.82..1.0)
       const u = isChunkZero ? 0.82 + rawU * 0.18 : rawU;
       const dist = startDist + u * length;
-      const weights = evaluateBiomeWeightsAtDistance(dist, seedNum);
+      const weights = forcedBiome
+        ? createForcedBiomeWeights(forcedBiome)
+        : evaluateBiomeWeightsAtDistance(dist, seedNum);
 
       curve.getPointAt(u, _p);
       curve.getTangentAt(u, _t).normalize();
@@ -607,7 +631,11 @@ export class TerrainCorridorManager {
     slot.geo.computeBoundingSphere();
   }
 
-  private rebuildLandmarks(chunks: readonly TrackChunk[], seedNum: number): void {
+  private rebuildLandmarks(
+    chunks: readonly TrackChunk[],
+    seedNum: number,
+    forcedBiome?: TerrainBiomeId,
+  ): void {
     let trunkCount = 0;
     let canopyCount = 0;
     let pineCount = 0;
@@ -658,7 +686,9 @@ export class TerrainCorridorManager {
       for (let i = 0; i < propCount; i++) {
         const u = (i + 0.5) / propCount;
         const dist = startDist + u * length;
-        const weights = evaluateBiomeWeightsAtDistance(dist, seedNum);
+        const weights = forcedBiome
+          ? createForcedBiomeWeights(forcedBiome)
+          : evaluateBiomeWeightsAtDistance(dist, seedNum);
         const biome = weights.dominant;
 
         curve.getPointAt(u, _p);
@@ -780,6 +810,18 @@ export class TerrainCorridorManager {
     }
     this.sharedMats.length = 0;
   }
+}
+
+function createForcedBiomeWeights(biome: TerrainBiomeId): BiomeWeights {
+  return {
+    meadow: biome === 'meadow' ? 1 : 0,
+    forest: biome === 'forest' ? 1 : 0,
+    canyon: biome === 'canyon' ? 1 : 0,
+    crystalCavern: biome === 'crystal-cavern' ? 1 : 0,
+    frozen: biome === 'frozen' ? 1 : 0,
+    foundry: biome === 'foundry' ? 1 : 0,
+    dominant: biome,
+  };
 }
 
 function smoothRamp(edge0: number, edge1: number, x: number): number {

@@ -284,6 +284,7 @@ export class Character {
   private landSquashVel = 0;
   private wasGrounded = true;
   private prevVerticalVel = 0;
+  private cutsceneMood: 'none' | 'wave' | 'worried' | 'hug' | 'cheer' = 'none';
 
   // Idle personality (blinking + curious look-around)
   private blinkCooldown = 2.6;
@@ -1009,6 +1010,10 @@ export class Character {
     this.celebrateTimer = 0.55;
   }
 
+  public setCutsceneMood(mood: 'none' | 'wave' | 'worried' | 'hug' | 'cheer'): void {
+    this.cutsceneMood = mood;
+  }
+
   public triggerHit(): void {
     this.hitTimer = 0.55;
   }
@@ -1393,6 +1398,42 @@ export class Character {
       rElbowX = THREE.MathUtils.lerp(rElbowX, 0.55, bw);
       pickRotX = THREE.MathUtils.lerp(pickRotX, 0.75, bw);
       pickRotZ = THREE.MathUtils.lerp(pickRotZ, 0.45, bw);
+    }
+
+    // 5b) Cutscene Mood Layer (Wave, Worried, Cheer, Hug)
+    if (!this.riding && this.cutsceneMood !== 'none') {
+      if (this.cutsceneMood === 'wave') {
+        const wv = Math.sin(this.elapsed * 9.5) * 0.24;
+        rShoulderX = 2.15 + wv;
+        rShoulderZ = 0.36;
+        rElbowX = 0.45 + wv * 0.4;
+        headRotZ = 0.08;
+      } else if (this.cutsceneMood === 'cheer') {
+        const bounce = Math.abs(Math.sin(this.elapsed * 7.5));
+        hipsY += bounce * 0.09;
+        lShoulderX = 2.4;
+        lShoulderZ = -0.45;
+        rShoulderX = 2.4;
+        rShoulderZ = 0.45;
+        lElbowX = 0.25;
+        rElbowX = 0.25;
+      } else if (this.cutsceneMood === 'worried') {
+        torsoRotX = -0.14;
+        lShoulderX = 0.72;
+        lShoulderZ = -0.35;
+        rShoulderX = 0.72;
+        rShoulderZ = 0.35;
+        browFocus = 0.9;
+      } else if (this.cutsceneMood === 'hug') {
+        torsoRotX = 0.22;
+        lShoulderX = 1.12;
+        lShoulderZ = 0.32;
+        lElbowX = 0.65;
+        rShoulderX = 1.12;
+        rShoulderZ = -0.32;
+        rElbowX = 0.65;
+        headRotX = 0.14;
+      }
     }
 
     // 6) Riding Minecart Layer (Seated posture + 2-Bone Analytical IK Grip & Reach!)

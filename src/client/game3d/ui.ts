@@ -23,10 +23,29 @@ import {
   formatMedalLabel,
   getDailyChallengeSpec,
 } from '../../shared/daily';
-import { ExpeditionSummary, PersistentStorage, RideRunStats } from './expedition';
-import { PlacedBuildingSave, SaveAccountData } from './storage';
+import {
+  DAILY_SPEED_PROFILE_IDS,
+  SPEED_PROFILES,
+  type DailySpeedProfileId,
+} from '../../shared/speedProfile';
+import {
+  STORY_LEVELS,
+  getStoryLevelSpec,
+} from '../../shared/story/levels';
+import {
+  STORY_SCRIPT,
+  getMenuFernLine,
+} from './story/storyText';
+import {
+  ExpeditionSummary,
+  PersistentStorage,
+  RideRunStats,
+  type RunMode,
+  type StoryLevelCompletionSummary,
+} from './expedition';
+import { PlacedBuildingSave, PlayerSettingsSave, SaveAccountData } from './storage';
 
-export type PanelType = 'mission' | 'workshop' | 'storage' | 'shop' | 'collections' | 'farm';
+export type PanelType = 'mission' | 'workshop' | 'storage' | 'shop' | 'collections' | 'farm' | 'settings' | 'story';
 
 export interface Mission {
   id: string;
@@ -48,6 +67,7 @@ export interface RideControlCallbacks {
 export interface PlayMenuCallbacks {
   onOpenMenu: () => void;
   onStartRide: () => void;
+  onOpenStoryMap: () => void;
   onResumeRide: () => void;
   onPauseRide: () => void;
   onExitRideToHome: () => void;
@@ -56,6 +76,18 @@ export interface PlayMenuCallbacks {
   onEnterFarm: () => void;
   onOpenShop: () => void;
   onOpenCollections: () => void;
+  onOpenSettings: () => void;
+}
+
+export interface StoryCallbacks {
+  onPlayLevel: (level: number, resumeCheckpoint: boolean) => void;
+  onReplayIntro?: () => void;
+}
+
+export interface SettingsCallbacks {
+  onUpdateSettings: (patch: Partial<PlayerSettingsSave>) => void;
+  onResetTutorialPrompts: () => void;
+  onReplayIntro?: () => void;
 }
 
 export interface BuildCallbacks {
@@ -166,11 +198,31 @@ export class UI {
   private lastDiamonds = -1;
   private readonly floatingPool: FloatingRewardEntry[] = [];
 
-  // Central Play Button & Menu + Daily Onboarding + Results
+  // Central Play Button & Menu + Daily Onboarding + Results + M1 Hazard Prompts
   private sideRideBtn!: HTMLButtonElement;
   private playMenuEl!: HTMLElement;
   private dailyLaunchEl!: HTMLElement;
   private rideContextHintEl!: HTMLElement;
+  private hazardPromptEl!: HTMLElement;
+  private hazardPromptIconEl!: HTMLElement;
+  private hazardPromptWordEl!: HTMLElement;
+  private hazardClearRingEl!: HTMLElement;
+  private storyKeyHudEl!: HTMLElement;
+  private storyHudTitleEl!: HTMLElement;
+  private storyHudSlotsEl!: HTMLElement;
+  private storyHudTargetEl!: HTMLElement;
+  private storyHudSlotEls: HTMLElement[] = [];
+  private storyHudLastCount = -1;
+  private storyCountdownEl!: HTMLElement;
+  private storyCountdownBadgeEl!: HTMLElement;
+  private cutsceneOverlayEl!: HTMLElement;
+  private cutsceneProgressEl!: HTMLElement;
+  private cutsceneSpeakerEl!: HTMLElement;
+  private cutsceneCaptionEl!: HTMLElement;
+  private cutsceneSkipCb: (() => void) | null = null;
+  private fernBubbleEl!: HTMLElement;
+  private fernBubbleTextEl!: HTMLElement;
+  private fernBubbleTimer = 0;
   private completionPanel!: HTMLElement;
   private buildDockEl!: HTMLElement;
   private buildCategory: BuildingCategory | 'owned' = 'basic';
@@ -195,6 +247,8 @@ export class UI {
   private buildCallbacks: BuildCallbacks | null = null;
   private farmCallbacks: FarmCallbacks | null = null;
   private shopCallbacks: ShopCallbacks | null = null;
+  private settingsCallbacks: SettingsCallbacks | null = null;
+  private storyCallbacks: StoryCallbacks | null = null;
   private returnHome: (() => void) | null = null;
   private menuInRide = false;
 
@@ -206,6 +260,10 @@ export class UI {
     this.buildHUD();
     this.buildFloatingLayer();
     this.buildSpeedLines();
+    this.buildHazardTelegraphHud();
+    this.buildStoryCountdown();
+    this.buildCutsceneOverlay();
+    this.buildFernSpeechBubble();
     this.buildMobileRideControls();
     this.buildSideRideButton();
     this.buildPlayMenu();
@@ -215,6 +273,8 @@ export class UI {
     this.buildFarmPanel();
     this.buildShopPanel();
     this.buildCollectionsPanel();
+    this.buildSettingsPanel();
+    this.buildStoryPanel();
     this.buildMissionPanel();
     this.buildWorkshopPanel();
     this.buildStoragePanel();
@@ -260,6 +320,14 @@ export class UI {
 
   public setShopCallbacks(callbacks: ShopCallbacks): void {
     this.shopCallbacks = callbacks;
+  }
+
+  public setSettingsCallbacks(callbacks: SettingsCallbacks): void {
+    this.settingsCallbacks = callbacks;
+  }
+
+  public setStoryCallbacks(callbacks: StoryCallbacks): void {
+    this.storyCallbacks = callbacks;
   }
 
   private buildHUD(): void {
@@ -354,9 +422,19 @@ export class UI {
     this.branchRightEl.className = 'side-opt';
     this.branchBanner.append(this.branchLeftEl, splitTitle, this.branchRightEl);
 
+    this.storyKeyHudEl = document.createElement('div');
+    this.storyKeyHudEl.id = 'story-key-hud';
+    this.storyHudTitleEl = document.createElement('span');
+    this.storyHudTitleEl.className = 'story-hud-title';
+    this.storyHudSlotsEl = document.createElement('div');
+    this.storyHudSlotsEl.className = 'story-key-slots';
+    this.storyHudTargetEl = document.createElement('span');
+    this.storyHudTargetEl.className = 'story-hud-target';
+    this.storyKeyHudEl.append(this.storyHudTitleEl, this.storyHudSlotsEl, this.storyHudTargetEl);
+
     const topContainer = document.createElement('div');
     topContainer.style.cssText = 'display:flex; flex-direction:column;';
-    topContainer.append(hud, this.branchBanner);
+    topContainer.append(hud, this.storyKeyHudEl, this.branchBanner);
     overlay.insertBefore(topContainer, overlay.firstChild);
   }
 
@@ -410,13 +488,13 @@ export class UI {
 
     const btnLeft = document.createElement('button');
     btnLeft.type = 'button';
-    btnLeft.className = 'ride-ctrl-btn';
-    btnLeft.textContent = '◀';
+    btnLeft.className = 'ride-ctrl-btn action-steer';
+    btnLeft.innerHTML = '<span>◀</span><span style="font-size:10px;">STEER</span>';
 
     const btnRight = document.createElement('button');
     btnRight.type = 'button';
-    btnRight.className = 'ride-ctrl-btn';
-    btnRight.textContent = '▶';
+    btnRight.className = 'ride-ctrl-btn action-steer';
+    btnRight.innerHTML = '<span>▶</span><span style="font-size:10px;">STEER</span>';
 
     leftGroup.append(btnLeft, btnRight);
 
@@ -433,13 +511,13 @@ export class UI {
 
     const btnDuck = document.createElement('button');
     btnDuck.type = 'button';
-    btnDuck.className = 'ride-ctrl-btn';
-    btnDuck.textContent = 'DUCK';
+    btnDuck.className = 'ride-ctrl-btn action-duck';
+    btnDuck.innerHTML = '<span>▼</span><span style="font-size:10px;">DUCK</span>';
 
     const btnJump = document.createElement('button');
     btnJump.type = 'button';
-    btnJump.className = 'ride-ctrl-btn';
-    btnJump.textContent = 'JUMP';
+    btnJump.className = 'ride-ctrl-btn action-jump';
+    btnJump.innerHTML = '<span>▲</span><span style="font-size:10px;">JUMP</span>';
 
     actionRow.append(btnDuck, btnJump);
     rightStack.append(btnBoost, actionRow);
@@ -576,9 +654,15 @@ export class UI {
         this.menuCallbacks?.onExitRideToHome();
       });
     } else {
-      addOption('START RIDE', 'Endless Rails', 'primary', () => {
+      addOption('START DAILY RIDE', 'Daily Seed', 'primary', () => {
         this.closePlayMenu();
         this.menuCallbacks?.onStartRide();
+      });
+      const storyLv = account.story.currentLevel;
+      const storySpec = getStoryLevelSpec(storyLv);
+      addOption('STORY MODE', `Lv ${storyLv} · ${storySpec.name}`, '', () => {
+        this.closePlayMenu();
+        this.menuCallbacks?.onOpenStoryMap();
       });
       addOption('HOME / BASE', 'Walk Around', '', () => {
         this.closePlayMenu();
@@ -599,6 +683,10 @@ export class UI {
       addOption('COLLECTIONS / INVENTORY', 'Records & Vault', '', () => {
         this.closePlayMenu();
         this.menuCallbacks?.onOpenCollections();
+      });
+      addOption('SETTINGS', SPEED_PROFILES[account.settings.dailySpeedProfile].label, '', () => {
+        this.closePlayMenu();
+        this.menuCallbacks?.onOpenSettings();
       });
     }
 
@@ -1129,6 +1217,276 @@ export class UI {
     if (prevScrollTop > 0) card.scrollTop = prevScrollTop;
   }
 
+  // ── Settings Panel ─────────────────────────────────────────────────────────
+  private buildSettingsPanel(): void {
+    const overlay = document.createElement('div');
+    overlay.id = 'panel-settings';
+    overlay.className = 'modal-overlay';
+    overlay.addEventListener('click', (e) => {
+      if (e.target === overlay) this.closePanel();
+    });
+    this.container.appendChild(overlay);
+    this.panels.set('settings', overlay);
+  }
+
+  public renderSettingsPanel(account: SaveAccountData): void {
+    this.cachedAccount = account;
+    const panel = this.panels.get('settings');
+    if (!panel) return;
+    panel.replaceChildren();
+
+    const card = document.createElement('div');
+    card.className = 'modal-card';
+    card.style.borderColor = '#f59e0b';
+
+    const header = document.createElement('div');
+    header.className = 'modal-header';
+    const title = document.createElement('h2');
+    title.className = 'modal-title';
+    title.style.color = '#fde68a';
+    title.textContent = 'GAME SETTINGS';
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'menu-close-btn';
+    closeBtn.textContent = '✕';
+    closeBtn.onclick = () => this.closePanel();
+    header.append(title, closeBtn);
+
+    const list = document.createElement('div');
+    list.className = 'settings-list';
+
+    // 1. Daily Speed Profile
+    const profBox = document.createElement('div');
+    profBox.className = 'settings-row';
+    profBox.style.flexDirection = 'column';
+    profBox.style.alignItems = 'stretch';
+    const profInfo = document.createElement('div');
+    profInfo.className = 'settings-row-info';
+    profInfo.innerHTML = `<div class="settings-row-title">Daily Speed Profile</div><div class="settings-row-desc">Each speed tier keeps its own Daily leaderboard</div>`;
+    const pills = document.createElement('div');
+    pills.className = 'daily-profile-pills';
+    for (const pid of DAILY_SPEED_PROFILE_IDS) {
+      const spec = SPEED_PROFILES[pid];
+      const pill = document.createElement('button');
+      pill.type = 'button';
+      pill.className = `daily-profile-pill ${account.settings.dailySpeedProfile === pid ? 'active' : ''}`;
+      pill.innerHTML = `<span>${spec.label.replace('Daily ', '')}</span><span class="daily-profile-sub">${spec.startSpeed}–${spec.capSpeed} m/s</span>`;
+      pill.onclick = () => {
+        this.settingsCallbacks?.onUpdateSettings({ dailySpeedProfile: pid });
+      };
+      pills.appendChild(pill);
+    }
+    profBox.append(profInfo, pills);
+
+    // 2. Sound toggle
+    const soundRow = document.createElement('div');
+    soundRow.className = 'settings-row';
+    const soundInfo = document.createElement('div');
+    soundInfo.className = 'settings-row-info';
+    soundInfo.innerHTML = `<div class="settings-row-title">Sound Effects & Telegraph Chimes</div><div class="settings-row-desc">Audio warning ticks, pickups, and coaster roll</div>`;
+    const soundBtn = document.createElement('button');
+    soundBtn.type = 'button';
+    soundBtn.className = `dock-btn ${account.settings.soundEnabled ? 'active' : ''}`;
+    soundBtn.textContent = account.settings.soundEnabled ? 'Sound: ON' : 'Sound: OFF';
+    soundBtn.onclick = () => {
+      this.settingsCallbacks?.onUpdateSettings({ soundEnabled: !account.settings.soundEnabled });
+    };
+    soundRow.append(soundInfo, soundBtn);
+
+    // 3. Colour-blind assist toggle
+    const cbRow = document.createElement('div');
+    cbRow.className = 'settings-row';
+    const cbInfo = document.createElement('div');
+    cbInfo.className = 'settings-row-info';
+    cbInfo.innerHTML = `<div class="settings-row-title">Colour-Blind Assist</div><div class="settings-row-desc">Show JUMP / DUCK / STEER text badges on track markers</div>`;
+    const cbBtn = document.createElement('button');
+    cbBtn.type = 'button';
+    cbBtn.className = `dock-btn ${account.settings.colorBlindAssist ? 'active' : ''}`;
+    cbBtn.textContent = account.settings.colorBlindAssist ? 'Assist: ON' : 'Assist: OFF';
+    cbBtn.onclick = () => {
+      this.settingsCallbacks?.onUpdateSettings({ colorBlindAssist: !account.settings.colorBlindAssist });
+    };
+    cbRow.append(cbInfo, cbBtn);
+
+    // 4. Reset HUD tutorial prompts (first 3 clears per action)
+    const tutRow = document.createElement('div');
+    tutRow.className = 'settings-row';
+    const tutInfo = document.createElement('div');
+    tutInfo.className = 'settings-row-info';
+    tutInfo.innerHTML = `<div class="settings-row-title">HUD Prompt Reminders</div><div class="settings-row-desc">Prompts fade after 3 clears per action (${account.tutorialClears.JUMP}/3 Jump · ${account.tutorialClears.DUCK}/3 Duck · ${account.tutorialClears.STEER}/3 Steer)</div>`;
+    const tutBtn = document.createElement('button');
+    tutBtn.type = 'button';
+    tutBtn.className = 'dock-btn';
+    tutBtn.textContent = 'Show Again';
+    tutBtn.onclick = () => {
+      this.settingsCallbacks?.onResetTutorialPrompts();
+    };
+    tutRow.append(tutInfo, tutBtn);
+
+    // 5. Replay Story Intro
+    const introRow = document.createElement('div');
+    introRow.className = 'settings-row';
+    const introInfo = document.createElement('div');
+    introInfo.className = 'settings-row-info';
+    introInfo.innerHTML = `<div class="settings-row-title">Story Mode Intro Cutscene</div><div class="settings-row-desc">Watch the Rail Baron &amp; Fern opening sequence again anytime</div>`;
+    const introBtn = document.createElement('button');
+    introBtn.type = 'button';
+    introBtn.className = 'dock-btn';
+    introBtn.textContent = 'Replay Intro';
+    introBtn.onclick = () => {
+      this.closePanel();
+      this.settingsCallbacks?.onReplayIntro?.();
+    };
+    introRow.append(introInfo, introBtn);
+
+    list.append(profBox, soundRow, cbRow, tutRow, introRow);
+    card.append(header, list);
+    panel.appendChild(card);
+  }
+
+  private buildStoryPanel(): void {
+    const overlay = document.createElement('div');
+    overlay.id = 'panel-story';
+    overlay.className = 'modal-overlay';
+    overlay.addEventListener('click', (e) => {
+      if (e.target === overlay) this.closePanel();
+    });
+    this.container.appendChild(overlay);
+    this.panels.set('story', overlay);
+  }
+
+  public renderStoryPanel(account: SaveAccountData): void {
+    this.cachedAccount = account;
+    const panel = this.panels.get('story');
+    if (!panel) return;
+    panel.replaceChildren();
+
+    const card = document.createElement('div');
+    card.className = 'modal-card';
+    card.style.borderColor = '#fbbf24';
+
+    const header = document.createElement('div');
+    header.className = 'modal-header';
+    const title = document.createElement('h2');
+    title.className = 'modal-title';
+    title.style.color = '#fde68a';
+    title.textContent = 'STORY MODE · RESCUE FERN';
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'menu-close-btn';
+    closeBtn.textContent = '✕';
+    closeBtn.onclick = () => this.closePanel();
+    header.append(title, closeBtn);
+
+    const sub = document.createElement('div');
+    sub.style.cssText = 'font-size:12px;color:#94a3b8;line-height:1.4;';
+    sub.textContent =
+      'Collect every prison key along each seeded line to unlock the Baron’s gate. Collecting a key saves your checkpoint on crash!';
+
+    const { story } = account;
+    const fernQuote = document.createElement('div');
+    fernQuote.className = 'story-fern-quote';
+    const fernLine = getMenuFernLine({
+      highestUnlockedLevel: story.highestUnlockedLevel,
+      currentLevel: story.currentLevel,
+      collectedKeysCount: story.collectedKeyIndices.length,
+      freeRideUnlocked: story.freeRideUnlocked,
+    });
+    fernQuote.innerHTML = `<strong style="color:#fdba74;white-space:nowrap;">FERN</strong><span>“${fernLine}”</span>`;
+
+    const replayRow = document.createElement('div');
+    replayRow.style.cssText = 'display:flex;justify-content:flex-end;';
+    const replayIntroBtn = document.createElement('button');
+    replayIntroBtn.type = 'button';
+    replayIntroBtn.className = 'dock-btn';
+    replayIntroBtn.textContent = 'Replay Story Intro';
+    replayIntroBtn.onclick = () => {
+      this.closePanel();
+      this.storyCallbacks?.onReplayIntro?.();
+    };
+    replayRow.appendChild(replayIntroBtn);
+
+    const list = document.createElement('div');
+    list.className = 'story-level-list';
+    for (const spec of STORY_LEVELS) {
+      const unlocked = spec.level <= story.highestUnlockedLevel;
+      const completed = story.completedLevels.includes(spec.level);
+      const bestDist = story.bestDistancePerLevel[spec.level] ?? 0;
+      const hasCheckpoint =
+        unlocked &&
+        story.currentLevel === spec.level &&
+        story.collectedKeyIndices.length > 0 &&
+        story.checkpointDistanceMeters > 0;
+
+      const row = document.createElement('div');
+      row.className = `story-level-card ${completed ? 'completed' : ''} ${!unlocked ? 'locked' : ''}`;
+
+      const head = document.createElement('div');
+      head.className = 'story-level-head';
+      const nameEl = document.createElement('div');
+      nameEl.className = 'story-level-name';
+      nameEl.textContent = `Level ${spec.level} · ${spec.name}`;
+      const badge = document.createElement('span');
+      badge.style.cssText = `font-size:11px;font-weight:800;color:${completed ? '#6ee7b7' : unlocked ? '#fde68a' : '#64748b'};`;
+      badge.textContent = completed ? '✓ CLEARED' : unlocked ? 'UNLOCKED' : '🔒 LOCKED';
+      head.append(nameEl, badge);
+
+      const meta = document.createElement('div');
+      meta.className = 'story-level-meta';
+      const keysText = spec.keysRequired === 0 ? 'Training Stretch' : `${spec.keysRequired} Keys`;
+      meta.textContent = `${spec.biomeLabel} · ${keysText} · Gate ${spec.gateDistanceMeters.toLocaleString()} m · Cap ${spec.speedCap} m/s${bestDist > 0 ? ` · Best ${bestDist} m` : ''}`;
+
+      const actions = document.createElement('div');
+      actions.className = 'story-level-actions';
+
+      if (unlocked) {
+        if (hasCheckpoint) {
+          const resumeBtn = document.createElement('button');
+          resumeBtn.type = 'button';
+          resumeBtn.className = 'dock-btn accent';
+          resumeBtn.textContent = `Resume (${story.collectedKeyIndices.length}/${spec.keysRequired} Keys · ${story.checkpointDistanceMeters} m)`;
+          resumeBtn.onclick = () => {
+            this.closePanel();
+            this.storyCallbacks?.onPlayLevel(spec.level, true);
+          };
+
+          const freshBtn = document.createElement('button');
+          freshBtn.type = 'button';
+          freshBtn.className = 'dock-btn';
+          freshBtn.textContent = 'Start Fresh';
+          freshBtn.onclick = () => {
+            this.closePanel();
+            this.storyCallbacks?.onPlayLevel(spec.level, false);
+          };
+          actions.append(resumeBtn, freshBtn);
+        } else {
+          const playBtn = document.createElement('button');
+          playBtn.type = 'button';
+          playBtn.className = 'dock-btn accent';
+          playBtn.textContent = completed ? 'Replay Chapter' : `Play Level ${spec.level}`;
+          playBtn.onclick = () => {
+            this.closePanel();
+            this.storyCallbacks?.onPlayLevel(spec.level, false);
+          };
+          actions.appendChild(playBtn);
+        }
+      } else {
+        const lockedBtn = document.createElement('button');
+        lockedBtn.type = 'button';
+        lockedBtn.className = 'dock-btn';
+        lockedBtn.disabled = true;
+        lockedBtn.textContent = `Clear Level ${spec.level - 1} to Unlock`;
+        actions.appendChild(lockedBtn);
+      }
+
+      row.append(head, meta, actions);
+      list.appendChild(row);
+    }
+
+    card.append(header, sub, fernQuote, replayRow, list);
+    panel.appendChild(card);
+  }
+
   public syncAccountSummaries(
     account: SaveAccountData,
     goldMult: number,
@@ -1145,6 +1503,8 @@ export class UI {
     if (this.activePanel === 'shop') this.renderShopPanel(account);
     else if (this.activePanel === 'collections') this.renderCollectionsPanel(account, storageLabel);
     else if (this.activePanel === 'farm') this.renderFarmPanel(account);
+    else if (this.activePanel === 'settings') this.renderSettingsPanel(account);
+    else if (this.activePanel === 'story') this.renderStoryPanel(account);
     if (this.isBuildDockOpen()) this.renderBuildDock();
     this.setStoredResources(
       {
@@ -1178,6 +1538,8 @@ export class UI {
     inRide: boolean,
     branchState: { visible: boolean; selectedSide: -1 | 1; leftLabel: string; rightLabel: string },
     dt = 0,
+    runMode: RunMode = 'daily',
+    storyGateMeters = 0,
   ): void {
     if (this.toastTimer > 0) {
       this.toastTimer = Math.max(0, this.toastTimer - dt);
@@ -1202,15 +1564,19 @@ export class UI {
     this.diamondSub.textContent = inRide ? `Vault ${storedDiamonds}` : '';
 
     const distMeters = Math.floor(stats.distanceMeters);
-    let targetSuffix = ` / ${DAILY_TARGETS.bronzeMeters} m · Bronze`;
-    if (distMeters >= DAILY_TARGETS.goldMeters) {
-      targetSuffix = ' · Gold ★';
-    } else if (distMeters >= DAILY_TARGETS.silverMeters) {
-      targetSuffix = ` / ${DAILY_TARGETS.goldMeters} m · Gold`;
-    } else if (distMeters >= DAILY_TARGETS.bronzeMeters) {
-      targetSuffix = ` / ${DAILY_TARGETS.silverMeters} m · Silver`;
+    if (runMode === 'story' && storyGateMeters > 0) {
+      this.distBadge.textContent = `${distMeters} / ${storyGateMeters} m · Gate`;
+    } else {
+      let targetSuffix = ` / ${DAILY_TARGETS.bronzeMeters} m · Bronze`;
+      if (distMeters >= DAILY_TARGETS.goldMeters) {
+        targetSuffix = ' · Gold ★';
+      } else if (distMeters >= DAILY_TARGETS.silverMeters) {
+        targetSuffix = ` / ${DAILY_TARGETS.goldMeters} m · Gold`;
+      } else if (distMeters >= DAILY_TARGETS.bronzeMeters) {
+        targetSuffix = ` / ${DAILY_TARGETS.silverMeters} m · Silver`;
+      }
+      this.distBadge.textContent = `${distMeters} m${targetSuffix}`;
     }
-    this.distBadge.textContent = `${distMeters} m${targetSuffix}`;
     this.biomeBadge.textContent = biomeLabel;
     this.biomeBadge.classList.toggle('water', isWater);
 
@@ -1305,6 +1671,231 @@ export class UI {
     if (hint) hint.textContent = text;
   }
 
+  private buildHazardTelegraphHud(): void {
+    const prompt = document.createElement('div');
+    prompt.id = 'hazard-prompt';
+    const icon = document.createElement('span');
+    icon.className = 'hazard-icon';
+    const word = document.createElement('span');
+    word.className = 'hazard-word';
+    prompt.append(icon, word);
+    this.hazardPromptEl = prompt;
+    this.hazardPromptIconEl = icon;
+    this.hazardPromptWordEl = word;
+    this.container.appendChild(prompt);
+
+    const ring = document.createElement('div');
+    ring.id = 'hazard-clear-ring';
+    this.hazardClearRingEl = ring;
+    this.container.appendChild(ring);
+  }
+
+  public setHazardPrompt(prompt: { icon: string; word: string; color: string } | null): void {
+    if (!prompt) {
+      this.hazardPromptEl.classList.remove('visible');
+      return;
+    }
+    if (this.hazardPromptIconEl.textContent !== prompt.icon) {
+      this.hazardPromptIconEl.textContent = prompt.icon;
+    }
+    if (this.hazardPromptWordEl.textContent !== prompt.word) {
+      this.hazardPromptWordEl.textContent = prompt.word;
+    }
+    this.hazardPromptEl.style.borderColor = prompt.color;
+    this.hazardPromptEl.style.color = prompt.color;
+    this.hazardPromptEl.classList.add('visible');
+  }
+
+  public triggerHazardClearRing(cssColor: string): void {
+    this.hazardClearRingEl.style.borderColor = cssColor;
+    this.hazardClearRingEl.classList.remove('flash');
+    void this.hazardClearRingEl.offsetWidth;
+    this.hazardClearRingEl.classList.add('flash');
+  }
+
+  private buildStoryCountdown(): void {
+    const el = document.createElement('div');
+    el.id = 'story-countdown';
+    const badge = document.createElement('div');
+    badge.className = 'story-countdown-badge';
+    el.appendChild(badge);
+    this.storyCountdownEl = el;
+    this.storyCountdownBadgeEl = badge;
+    this.container.appendChild(el);
+  }
+
+  public setStoryCountdown(label: string | null): void {
+    if (!label) {
+      this.storyCountdownEl.classList.remove('visible');
+      return;
+    }
+    if (this.storyCountdownBadgeEl.textContent !== label) {
+      this.storyCountdownBadgeEl.textContent = label;
+    }
+    this.storyCountdownEl.classList.add('visible');
+  }
+
+  private buildCutsceneOverlay(): void {
+    const overlay = document.createElement('div');
+    overlay.id = 'story-cutscene-overlay';
+
+    const topBar = document.createElement('div');
+    topBar.className = 'cutscene-top-bar';
+
+    const progress = document.createElement('div');
+    progress.className = 'cutscene-progress';
+    progress.textContent = 'STORY CUTSCENE';
+
+    const skipBtn = document.createElement('button');
+    skipBtn.type = 'button';
+    skipBtn.id = 'btn-skip-cutscene';
+    skipBtn.className = 'cutscene-skip-btn';
+    skipBtn.textContent = 'Skip ▶▶';
+    skipBtn.onclick = () => {
+      this.cutsceneSkipCb?.();
+    };
+    topBar.append(progress, skipBtn);
+
+    const bottomBar = document.createElement('div');
+    bottomBar.className = 'cutscene-bottom-bar';
+
+    const speaker = document.createElement('div');
+    speaker.className = 'cutscene-speaker';
+
+    const caption = document.createElement('div');
+    caption.className = 'cutscene-caption';
+
+    const hint = document.createElement('div');
+    hint.className = 'cutscene-hint';
+    hint.textContent = 'Press Space / Esc or tap Skip';
+
+    bottomBar.append(speaker, caption, hint);
+    overlay.append(topBar, bottomBar);
+
+    this.cutsceneOverlayEl = overlay;
+    this.cutsceneProgressEl = progress;
+    this.cutsceneSpeakerEl = speaker;
+    this.cutsceneCaptionEl = caption;
+    this.container.appendChild(overlay);
+  }
+
+  public showCutsceneOverlay(
+    speaker: string,
+    caption: string,
+    progressLabel: string,
+    onSkip: () => void,
+  ): void {
+    this.cutsceneSkipCb = onSkip;
+    this.cutsceneSpeakerEl.textContent = speaker;
+    this.cutsceneCaptionEl.textContent = caption;
+    this.cutsceneProgressEl.textContent = progressLabel;
+    this.cutsceneOverlayEl.classList.add('visible');
+    document.body.classList.add('in-cutscene');
+  }
+
+  public hideCutsceneOverlay(): void {
+    this.cutsceneSkipCb = null;
+    this.cutsceneOverlayEl.classList.remove('visible');
+    document.body.classList.remove('in-cutscene');
+  }
+
+  public isCutsceneOverlayOpen(): boolean {
+    return this.cutsceneOverlayEl.classList.contains('visible');
+  }
+
+  private buildFernSpeechBubble(): void {
+    const bubble = document.createElement('div');
+    bubble.id = 'fern-speech-bubble';
+    const tag = document.createElement('span');
+    tag.className = 'fern-bubble-tag';
+    tag.textContent = 'FERN';
+    const text = document.createElement('span');
+    text.className = 'fern-bubble-text';
+    bubble.append(tag, text);
+    this.fernBubbleEl = bubble;
+    this.fernBubbleTextEl = text;
+    this.container.appendChild(bubble);
+  }
+
+  public showFernSpeech(text: string, durationSec = 3.0): void {
+    if (!text) return;
+    this.fernBubbleTextEl.textContent = text;
+    this.fernBubbleTimer = Math.max(0.5, durationSec);
+    this.fernBubbleEl.classList.add('visible');
+  }
+
+  public hideFernSpeech(): void {
+    this.fernBubbleTimer = 0;
+    this.fernBubbleEl.classList.remove('visible');
+  }
+
+  public updateFernSpeech(dt: number): void {
+    if (this.fernBubbleTimer <= 0) return;
+    this.fernBubbleTimer = Math.max(0, this.fernBubbleTimer - dt);
+    if (this.fernBubbleTimer === 0) {
+      this.fernBubbleEl.classList.remove('visible');
+    }
+  }
+
+  public setStoryKeyHud(
+    state: {
+      visible: boolean;
+      level: number;
+      levelName: string;
+      keysRequired: number;
+      collectedKeyIndices: ReadonlyArray<number>;
+      nextTargetLabel: string;
+    } | null,
+  ): void {
+    if (!state || !state.visible) {
+      this.storyKeyHudEl.classList.remove('visible');
+      return;
+    }
+    this.storyKeyHudEl.classList.add('visible');
+    const titleStr = `Lv ${state.level} · ${state.levelName}`;
+    if (this.storyHudTitleEl.textContent !== titleStr) {
+      this.storyHudTitleEl.textContent = titleStr;
+    }
+
+    if (this.storyHudLastCount !== state.keysRequired) {
+      this.storyHudLastCount = state.keysRequired;
+      this.storyHudSlotsEl.replaceChildren();
+      this.storyHudSlotEls = [];
+      if (state.keysRequired === 0) {
+        const tag = document.createElement('span');
+        tag.style.cssText = 'font-size:11px;font-weight:700;color:#6ee7b7;';
+        tag.textContent = 'Training Stretch';
+        this.storyHudSlotsEl.appendChild(tag);
+      } else {
+        for (let i = 0; i < state.keysRequired; i++) {
+          const slot = document.createElement('span');
+          slot.className = 'story-key-slot';
+          slot.textContent = '⚷';
+          this.storyHudSlotsEl.appendChild(slot);
+          this.storyHudSlotEls.push(slot);
+        }
+      }
+    }
+
+    const collectedSet = new Set(state.collectedKeyIndices);
+    for (let i = 0; i < this.storyHudSlotEls.length; i++) {
+      this.storyHudSlotEls[i]!.classList.toggle('collected', collectedSet.has(i));
+    }
+
+    if (this.storyHudTargetEl.textContent !== state.nextTargetLabel) {
+      this.storyHudTargetEl.textContent = state.nextTargetLabel;
+    }
+  }
+
+  public flashStoryKeySlot(keyIndex: number): void {
+    const slot = this.storyHudSlotEls[keyIndex];
+    if (!slot) return;
+    slot.classList.add('collected');
+    slot.classList.remove('pop');
+    void slot.offsetWidth;
+    slot.classList.add('pop');
+  }
+
   private buildDailyLaunchCard(): void {
     const el = document.createElement('div');
     el.id = 'daily-launch';
@@ -1316,11 +1907,14 @@ export class UI {
     overview: DailyOverviewResponse,
     onPlayDaily: () => void,
     onVisitHomestead: () => void,
+    onSelectProfile?: (profile: DailySpeedProfileId) => void,
+    onPlayStory?: () => void,
   ): void {
     this.closePanel();
     this.closePlayMenu();
     this.dailyLaunchEl.replaceChildren();
 
+    const activeProfile = overview.speedProfile ?? 'normal';
     const card = document.createElement('div');
     card.className = 'daily-launch-card';
 
@@ -1354,6 +1948,27 @@ export class UI {
     whoText.textContent = `${who}${sub}`;
     attr.appendChild(whoText);
 
+    // Daily Speed Profile Picker
+    const profGroup = document.createElement('div');
+    profGroup.className = 'daily-profile-group';
+    const profLabel = document.createElement('div');
+    profLabel.className = 'daily-profile-label';
+    profLabel.textContent = `Speed Tier · ${SPEED_PROFILES[activeProfile].label} Board`;
+    const profPills = document.createElement('div');
+    profPills.className = 'daily-profile-pills';
+    for (const pid of DAILY_SPEED_PROFILE_IDS) {
+      const spec = SPEED_PROFILES[pid];
+      const pill = document.createElement('button');
+      pill.type = 'button';
+      pill.className = `daily-profile-pill ${activeProfile === pid ? 'active' : ''}`;
+      pill.innerHTML = `<span>${spec.label.replace('Daily ', '')}</span><span class="daily-profile-sub">${spec.startSpeed}–${spec.capSpeed} m/s</span>`;
+      pill.onclick = () => {
+        onSelectProfile?.(pid);
+      };
+      profPills.appendChild(pill);
+    }
+    profGroup.append(profLabel, profPills);
+
     const stats = document.createElement('div');
     stats.className = 'daily-stats-strip';
     const addCell = (label: string, val: string) => {
@@ -1383,10 +1998,25 @@ export class UI {
     const playBtn = document.createElement('button');
     playBtn.type = 'button';
     playBtn.className = 'daily-primary-btn';
-    playBtn.textContent = overview.playedToday ? 'Play Daily Again' : 'Play Daily Run';
+    playBtn.textContent = overview.playedToday
+      ? `Play ${SPEED_PROFILES[activeProfile].label} Again`
+      : `Play ${SPEED_PROFILES[activeProfile].label}`;
     playBtn.onclick = () => {
       this.closeDailyLaunchCard();
       onPlayDaily();
+    };
+
+    const storyBtn = document.createElement('button');
+    storyBtn.type = 'button';
+    storyBtn.className = 'daily-secondary-btn';
+    storyBtn.style.borderColor = '#fbbf24';
+    storyBtn.style.color = '#fde68a';
+    const curLv = this.cachedAccount?.story.currentLevel ?? 0;
+    const curSpec = getStoryLevelSpec(curLv);
+    storyBtn.textContent = `Story Mode · Lv ${curLv} ${curSpec.name}`;
+    storyBtn.onclick = () => {
+      this.closeDailyLaunchCard();
+      onPlayStory?.();
     };
 
     const homeBtn = document.createElement('button');
@@ -1398,7 +2028,9 @@ export class UI {
       onVisitHomestead();
     };
 
-    card.append(meta, title, desc, attr, stats, playBtn, homeBtn);
+    card.append(meta, title, desc, attr, profGroup, stats, playBtn);
+    if (onPlayStory) card.appendChild(storyBtn);
+    card.appendChild(homeBtn);
     this.dailyLaunchEl.appendChild(card);
     this.dailyLaunchEl.classList.add('open');
   }
@@ -1448,6 +2080,8 @@ export class UI {
 
     const isCrash = summary.endReason === 'collision';
     const spec = overview.spec ?? getDailyChallengeSpec();
+    const activeProfile = dailyResult?.speedProfile ?? overview.speedProfile ?? 'normal';
+    const profileLabel = SPEED_PROFILES[activeProfile].label;
     const scoreShown = dailyResult?.validatedScore ?? summary.score;
     const distShown = dailyResult?.validatedDistance ?? summary.distanceMeters;
     const medal = dailyResult?.medal ?? computeDailyMedal(distShown, scoreShown);
@@ -1462,11 +2096,18 @@ export class UI {
 
     const routeLine = document.createElement('div');
     routeLine.className = 'daily-meta-line';
-    routeLine.textContent = `Daily #${spec.routeNumber} · ${spec.routeTitle} · ${spec.dateLabel}`;
+    routeLine.textContent = `Daily #${spec.routeNumber} · ${profileLabel} · ${spec.routeTitle} · ${spec.dateLabel}`;
 
     const title = document.createElement('h2');
-    title.textContent = isCrash ? `DERAILED — ${summary.hitObstacleLabel || 'Canyon Hazard'}` : 'DAILY RUN COMPLETE';
+    title.textContent = isCrash ? 'DERAILED' : 'DAILY RUN COMPLETE';
     title.style.cssText = `margin:0;color:${isCrash ? '#fca5a5' : '#6ee7b7'};font-size:20px;font-weight:900;`;
+
+    let crashBanner: HTMLElement | null = null;
+    if (isCrash) {
+      crashBanner = document.createElement('div');
+      crashBanner.className = 'daily-crash-banner';
+      crashBanner.textContent = summary.hitObstacleLabel || 'You hit a canyon hazard.';
+    }
 
     const medalRow = document.createElement('div');
     medalRow.className = 'daily-medal-row';
@@ -1480,6 +2121,7 @@ export class UI {
     medalRow.append(medalLeft, medalRight);
 
     const rows: Array<[string, string]> = [
+      ['Speed Profile', profileLabel],
       ['Validated Score', `${scoreShown.toLocaleString()} pts`],
       ['Distance', `${distShown.toLocaleString()} m`],
       ['Run Loot', `+${summary.goldCollected} Gold · +${summary.diamondsCollected} ◆`],
@@ -1500,14 +2142,16 @@ export class UI {
       list.append(a, b);
     }
 
-    card.append(routeLine, title, medalRow, list);
+    card.append(routeLine, title);
+    if (crashBanner) card.appendChild(crashBanner);
+    card.append(medalRow, list);
 
     if (leaderboard.length > 0) {
       const lb = document.createElement('div');
       lb.className = 'daily-lb';
       const head = document.createElement('div');
       head.className = 'daily-lb-head';
-      head.innerHTML = `<span>Today's Subreddit Top 5</span><span>Score · Dist</span>`;
+      head.innerHTML = `<span>Today's ${profileLabel} Top 5</span><span>Score · Dist</span>`;
       lb.appendChild(head);
 
       leaderboard.forEach((entry, idx) => {
@@ -1585,6 +2229,195 @@ export class UI {
     actions.append(socialRow, homeBtn, feedback);
     card.appendChild(actions);
 
+    this.completionPanel.appendChild(card);
+    this.completionPanel.style.display = 'flex';
+  }
+
+  public showStoryLevelComplete(
+    summary: StoryLevelCompletionSummary,
+    callbacks: {
+      onNextLevel: () => void;
+      onReplayLevel: () => void;
+      onOpenStoryMap: () => void;
+      onReturnHome: () => void;
+    },
+  ): void {
+    this.closePlayMenu();
+    this.closeDailyLaunchCard();
+    this.setRideContextHint(null);
+    this.returnHome = callbacks.onReturnHome;
+    this.completionPanel.replaceChildren();
+
+    const card = document.createElement('div');
+    card.className = 'daily-result-card';
+    card.style.borderColor = '#34d399';
+
+    const meta = document.createElement('div');
+    meta.className = 'daily-meta-line';
+    meta.style.color = '#6ee7b7';
+    meta.textContent = `STORY LEVEL ${summary.level} CLEARED`;
+
+    const title = document.createElement('h2');
+    title.textContent = `${summary.levelName} · Gate Unlocked!`;
+    title.style.cssText = 'margin:0;color:#fffaf0;font-size:20px;font-weight:900;';
+
+    const mins = Math.floor(summary.elapsedSec / 60);
+    const secs = (summary.elapsedSec % 60).toFixed(1).padStart(4, '0');
+    const timeStr = `${mins}:${secs}`;
+
+    const rows: Array<[string, string]> = [
+      ['Clear Time', timeStr],
+      ['Keys Collected', summary.keysRequired === 0 ? 'Training Complete' : `${summary.keysCollected} / ${summary.keysRequired}`],
+      ['Gate Distance', `${summary.distanceMeters.toLocaleString()} m`],
+      ['Best Level Distance', `${summary.bestDistanceForLevel.toLocaleString()} m`],
+      ['Coins Earned', `+${summary.goldCollected} Gold · +${summary.diamondsCollected} ◆`],
+    ];
+
+    const list = document.createElement('div');
+    list.style.cssText = 'display:grid;grid-template-columns:1fr auto;gap:7px 12px;padding:12px;background:#ffffff0d;border-radius:10px;font-size:13px;font-variant-numeric:tabular-nums;';
+    for (const [name, value] of rows) {
+      const a = document.createElement('span');
+      a.style.color = '#94a3b8';
+      a.textContent = name;
+      const b = document.createElement('strong');
+      b.style.color = '#f8fafc';
+      b.textContent = value;
+      list.append(a, b);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'daily-result-actions';
+
+    if (summary.nextLevel !== null) {
+      const nextSpec = getStoryLevelSpec(summary.nextLevel);
+      const nextBtn = document.createElement('button');
+      nextBtn.type = 'button';
+      nextBtn.className = 'daily-primary-btn';
+      nextBtn.textContent = `Play Level ${summary.nextLevel}: ${nextSpec.name}`;
+      nextBtn.onclick = () => {
+        this.hideCompletion();
+        callbacks.onNextLevel();
+      };
+      actions.appendChild(nextBtn);
+    }
+
+    const rowBtns = document.createElement('div');
+    rowBtns.className = 'daily-result-row';
+
+    const replayBtn = document.createElement('button');
+    replayBtn.type = 'button';
+    replayBtn.className = 'daily-secondary-btn';
+    replayBtn.textContent = 'Replay Level';
+    replayBtn.onclick = () => {
+      this.hideCompletion();
+      callbacks.onReplayLevel();
+    };
+
+    const mapBtn = document.createElement('button');
+    mapBtn.type = 'button';
+    mapBtn.className = 'daily-secondary-btn';
+    mapBtn.textContent = 'Chapter Map';
+    mapBtn.onclick = () => {
+      this.hideCompletion();
+      callbacks.onOpenStoryMap();
+    };
+    rowBtns.append(replayBtn, mapBtn);
+
+    const homeBtn = document.createElement('button');
+    homeBtn.type = 'button';
+    homeBtn.className = 'daily-secondary-btn';
+    homeBtn.textContent = 'Visit Homestead';
+    homeBtn.onclick = () => this.returnHome?.();
+
+    actions.append(rowBtns, homeBtn);
+    if (summary.nextLevel === null) {
+      const credits = document.createElement('div');
+      credits.className = 'story-credits-box';
+      const cTitle = document.createElement('div');
+      cTitle.className = 'story-credits-title';
+      cTitle.textContent = STORY_SCRIPT.gateScene.creditsTitle;
+      const cSub = document.createElement('div');
+      cSub.className = 'story-credits-sub';
+      cSub.textContent = STORY_SCRIPT.gateScene.creditsSubtitle;
+      credits.append(cTitle, cSub);
+      card.append(meta, title, credits, list, actions);
+    } else {
+      card.append(meta, title, list, actions);
+    }
+    this.completionPanel.appendChild(card);
+    this.completionPanel.style.display = 'flex';
+  }
+
+  public showStoryGateMissed(
+    info: {
+      level: number;
+      levelName: string;
+      keysCollected: number;
+      keysRequired: number;
+      checkpointMeters: number;
+      goldEarned: number;
+    },
+    callbacks: {
+      onRetryCheckpoint: () => void;
+      onRestartLevel: () => void;
+      onReturnHome: () => void;
+    },
+  ): void {
+    this.closePlayMenu();
+    this.closeDailyLaunchCard();
+    this.setRideContextHint(null);
+    this.returnHome = callbacks.onReturnHome;
+    this.completionPanel.replaceChildren();
+
+    const missing = Math.max(1, info.keysRequired - info.keysCollected);
+    const card = document.createElement('div');
+    card.className = 'daily-result-card crash';
+
+    const meta = document.createElement('div');
+    meta.className = 'daily-meta-line';
+    meta.style.color = '#fca5a5';
+    meta.textContent = `PRISON GATE LOCKED · LEVEL ${info.level}`;
+
+    const title = document.createElement('h2');
+    title.textContent = `Need ${missing} more key${missing === 1 ? '' : 's'}!`;
+    title.style.cssText = 'margin:0;color:#fecaca;font-size:20px;font-weight:900;';
+
+    const msg = document.createElement('div');
+    msg.className = 'daily-crash-banner';
+    msg.textContent = `You reached ${info.levelName}'s Prison Gate with ${info.keysCollected} of ${info.keysRequired} keys. Grab every key on the line to break the lock.`;
+
+    const actions = document.createElement('div');
+    actions.className = 'daily-result-actions';
+
+    if (info.checkpointMeters > 0) {
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'daily-primary-btn';
+      retryBtn.textContent = `Retry from Checkpoint (${info.checkpointMeters} m)`;
+      retryBtn.onclick = () => {
+        this.hideCompletion();
+        callbacks.onRetryCheckpoint();
+      };
+      actions.appendChild(retryBtn);
+    }
+
+    const restartBtn = document.createElement('button');
+    restartBtn.type = 'button';
+    restartBtn.className = info.checkpointMeters > 0 ? 'daily-secondary-btn' : 'daily-primary-btn';
+    restartBtn.textContent = 'Restart Level';
+    restartBtn.onclick = () => {
+      this.hideCompletion();
+      callbacks.onRestartLevel();
+    };
+
+    const homeBtn = document.createElement('button');
+    homeBtn.type = 'button';
+    homeBtn.className = 'daily-secondary-btn';
+    homeBtn.textContent = 'Visit Homestead';
+    homeBtn.onclick = () => this.returnHome?.();
+
+    actions.append(restartBtn, homeBtn);
+    card.append(meta, title, msg, actions);
     this.completionPanel.appendChild(card);
     this.completionPanel.style.display = 'flex';
   }
@@ -1810,6 +2643,12 @@ export class UI {
     } else if (type === 'farm') {
       panel.classList.add('open');
       if (this.cachedAccount) this.renderFarmPanel(this.cachedAccount);
+    } else if (type === 'settings') {
+      panel.classList.add('open');
+      if (this.cachedAccount) this.renderSettingsPanel(this.cachedAccount);
+    } else if (type === 'story') {
+      panel.classList.add('open');
+      if (this.cachedAccount) this.renderStoryPanel(this.cachedAccount);
     }
   }
 
@@ -1890,6 +2729,12 @@ export class UI {
     this.playMenuEl.remove();
     this.dailyLaunchEl.remove();
     this.rideContextHintEl.remove();
+    this.hazardPromptEl.remove();
+    this.hazardClearRingEl.remove();
+    this.storyKeyHudEl.remove();
+    this.storyCountdownEl.remove();
+    this.cutsceneOverlayEl.remove();
+    this.fernBubbleEl.remove();
     this.buildDockEl.remove();
     this.completionPanel.remove();
     this.floatingLayer.remove();

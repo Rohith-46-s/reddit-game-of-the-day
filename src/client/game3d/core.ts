@@ -34,15 +34,17 @@ import { PbrTextureBank } from './textures';
 import { SkyAtmosphere } from './sky';
 import { AtmosphereParticles } from './particles';
 import { PostFXManager } from './postfx';
+import { SPEED_PROFILES, computeRideTargetSpeed } from '../../shared/speedProfile';
+import { getStoryLevelSpec } from '../../shared/story/levels';
+import { FernFoxRig, PrisonCageRig, RailBaronRig } from './story/characters';
+import { StoryCutsceneRunner, type CutsceneSoundCue } from './story/cutscene';
+import { getKeyPickupLine, getMenuFernLine } from './story/storyText';
+import { StoryClient } from './story/storyClient';
+import type { StoryRunReport } from '../../shared/story/validate';
 
 const INTERACT_KEY_COOLDOWN = 0.3;
 const WALK_MOVE_SPEED = 5.2;
 const RUN_MOVE_SPEED = 9.4;
-
-const BASE_RIDE_SPEED = 18;
-const MAX_BASE_SPEED = 29;
-const BOOST_BONUS_SPEED = 10;
-const WATER_FLUME_BONUS = 4.5;
 
 const _camFwd = new THREE.Vector3();
 const _camRight = new THREE.Vector3();
@@ -166,15 +168,10 @@ export class Game3D {
   private ui!: UI;
   private readonly expedition = new ExpeditionController();
   private readonly dailyClient = new DailyClient();
+  private readonly storyClient = new StoryClient();
 
   private hudClock = 0;
   private cloudSyncTimer: number | null = null;
-  private rideHintFlags = {
-    steered: false,
-    jumped: false,
-    ducked: false,
-    boosted: false,
-  };
 
   // On-foot physics
   private grounded = true;
@@ -213,6 +210,13 @@ export class Game3D {
   private crashTimer = 0;
   private crashDir = 1;
   private rideLandingImpulse = 0;
+  private storyCountdownTimer = 0;
+  private storyCountdownStep = 0;
+  private storyGoBannerTimer = 0;
+  private fernRig!: FernFoxRig;
+  private baronRig!: RailBaronRig;
+  private prisonCageRig!: PrisonCageRig;
+  private cutsceneRunner!: StoryCutsceneRunner;
 
   // Build & Farm interaction raycasting
   private readonly raycaster = new THREE.Raycaster();
@@ -363,6 +367,17 @@ export class Game3D {
 
     this.ui = new UI();
     this.ui.setLocation('Crystal Canyon · Home Base');
+
+    this.fernRig = new FernFoxRig();
+    this.baronRig = new RailBaronRig();
+    this.prisonCageRig = new PrisonCageRig(5);
+    this.cutsceneRunner = new StoryCutsceneRunner({
+      scene: this.scene,
+      fern: this.fernRig,
+      baron: this.baronRig,
+      cage: this.prisonCageRig,
+    });
+
     this.wireCallbacks();
 
     this.expedition.setOnAccountChanged((acc) => {
@@ -611,11 +626,37 @@ export class Game3D {
       () => {
         this.ui.showToast('Explore Homestead, Build Village, or tap ▶ to ride anytime.', 'ok');
       },
+      (profile) => {
+        this.expedition.updateSettings({ dailySpeedProfile: profile });
+        this.dailyClient.setSpeedProfile(profile);
+        this.openDailyLaunch();
+        void this.dailyClient.refreshOverview(profile).then(() => {
+          if (!this.disposed && this.ui.isDailyLaunchOpen()) {
+            this.openDailyLaunch();
+          }
+        });
+      },
+      () => this.openStoryChapterMap(),
+    );
+  }
+
+  private openStoryChapterMap(): void {
+    this.ui.openPanel('story');
+    const st = this.expedition.account.story;
+    this.ui.showFernSpeech(
+      getMenuFernLine({
+        highestUnlockedLevel: st.highestUnlockedLevel,
+        currentLevel: st.currentLevel,
+        collectedKeysCount: st.collectedKeyIndices.length,
+        freeRideUnlocked: st.freeRideUnlocked,
+      }),
+      3.0,
     );
   }
 
   private async hydrateDailyAndCloud(): Promise<void> {
-    const overview = await this.dailyClient.refreshOverview();
+    const profile = this.expedition.account.settings.dailySpeedProfile;
+    const overview = await this.dailyClient.refreshOverview(profile);
     if (this.disposed) return;
     if (this.ui.isDailyLaunchOpen()) {
       this.openDailyLaunch();
@@ -625,6 +666,46 @@ export class Game3D {
       if (!this.disposed && cloud) {
         const merged = this.expedition.mergeCloudAccount(cloud);
         this.syncAccountState(merged);
+      }
+    }
+    const serverStory = await this.storyClient.fetchServerProgress();
+    if (!this.disposed && serverStory && serverStory.ok && serverStory.hasServerProgress) {
+      const { reconciled, disagreed } = this.expedition.reconcileServerStoryProgress(
+        serverStory.progress,
+        serverStory.hasServerProgress,
+      );
+      if (reconciled) {
+        this.syncAccountState(this.expedition.account);
+        if (disagreed) {
+          this.ui.showToast('Progress restored from your account.', 'ok');
+        }
+      }
+    }
+  }
+
+  private async submitStoryLegReport(report: StoryRunReport): Promise<void> {
+    const username = this.dailyClient.getOverview().username;
+    const payload: StoryRunReport = username ? { ...report, username } : report;
+    const res = await this.storyClient.submitStoryReport(payload);
+    if (this.disposed || !res) return;
+
+    if (res.ok) {
+      // Do not clobber keys already picked up in a faster follow-up leg while riding
+      if (this.expedition.state !== 'riding') {
+        this.expedition.reconcileServerStoryProgress(res.progress, true);
+        this.syncAccountState(this.expedition.account);
+      }
+      return;
+    }
+
+    if (res.progress) {
+      const { disagreed } = this.expedition.reconcileServerStoryProgress(res.progress, true);
+      this.syncAccountState(this.expedition.account);
+      if (disagreed || !res.duplicate) {
+        this.ui.showToast(
+          disagreed ? 'Progress restored from your account.' : (res.reason ?? 'Story progress check failed.'),
+          'warn',
+        );
       }
     }
   }
@@ -639,8 +720,18 @@ export class Game3D {
     }, 1200);
   }
 
+  private applySettingsSideEffects(account: SaveAccountData): void {
+    this.audio.setMuted(!account.settings.soundEnabled);
+    this.ui.setMutedIcon(!account.settings.soundEnabled);
+    this.endlessTrack.setColorBlindAssist(account.settings.colorBlindAssist);
+    if (this.dailyClient.getSpeedProfile() !== account.settings.dailySpeedProfile) {
+      this.dailyClient.setSpeedProfile(account.settings.dailySpeedProfile);
+    }
+  }
+
   private syncAccountState(account: SaveAccountData): void {
     this.village.syncPlacedBuildings(account.buildings, (x, z) => this.environment.getGroundHeight(x, z));
+    this.applySettingsSideEffects(account);
     this.ui.syncAccountSummaries(
       account,
       this.expedition.getHouseGoldMultiplier(),
@@ -674,7 +765,9 @@ export class Game3D {
       },
       onToggleMute: () => {
         this.audio.unlock();
-        return this.audio.toggleMute();
+        const muted = this.audio.toggleMute();
+        this.expedition.updateSettings({ soundEnabled: !muted });
+        return muted;
       },
     });
 
@@ -700,14 +793,66 @@ export class Game3D {
         }
       },
       onStartRide: () => this.startEndlessRide(),
+      onOpenStoryMap: () => this.openStoryChapterMap(),
       onResumeRide: () => this.resumeEndlessRide(),
       onPauseRide: () => this.pauseEndlessRide(true),
-      onExitRideToHome: () => this.exitRideToResults(),
+      onExitRideToHome: () => {
+        if (this.expedition.runMode === 'story') {
+          const res = this.expedition.finalizeStoryCheckpointCrash('abort');
+          void this.submitStoryLegReport(res.report);
+          this.cleanupRideToHomeBase();
+          this.ui.showToast('Story progress saved — returned to Homestead.', 'ok');
+        } else {
+          this.exitRideToResults();
+        }
+      },
       onGoHome: () => this.switchToHomeMode(),
       onEnterBuild: () => this.enterBuildMode(),
       onEnterFarm: () => this.enterFarmMode(),
       onOpenShop: () => this.ui.openPanel('shop'),
       onOpenCollections: () => this.ui.openPanel('collections'),
+      onOpenSettings: () => this.ui.openPanel('settings'),
+    });
+
+    this.ui.setStoryCallbacks({
+      onPlayLevel: (level, resumeCheckpoint) => {
+        if (!resumeCheckpoint && this.expedition.shouldPlayStoryIntro()) {
+          this.expedition.markStoryIntroSeen();
+          this.playStoryIntroCutscene(() => {
+            this.startStoryRide(level, false);
+          });
+          return;
+        }
+        this.startStoryRide(level, resumeCheckpoint);
+      },
+      onReplayIntro: () => {
+        this.expedition.markStoryIntroSeen();
+        this.playStoryIntroCutscene(() => {
+          this.cleanupRideToHomeBase();
+          this.ui.openPanel('story');
+        });
+      },
+    });
+
+    this.ui.setSettingsCallbacks({
+      onUpdateSettings: (patch) => {
+        const updated = this.expedition.updateSettings(patch);
+        this.applySettingsSideEffects(this.expedition.account);
+        if (patch.dailySpeedProfile) {
+          this.dailyClient.setSpeedProfile(updated.dailySpeedProfile);
+          void this.dailyClient.refreshOverview(updated.dailySpeedProfile);
+        }
+      },
+      onResetTutorialPrompts: () => {
+        this.expedition.resetTutorialClears();
+        this.ui.showToast('HUD action prompts reset for the next 3 clears each.', 'ok');
+      },
+      onReplayIntro: () => {
+        this.expedition.markStoryIntroSeen();
+        this.playStoryIntroCutscene(() => {
+          this.cleanupRideToHomeBase();
+        });
+      },
     });
 
     this.ui.setBuildCallbacks({
@@ -1050,7 +1195,12 @@ export class Game3D {
   }
 
   public startEndlessRide(): void {
-    if (this.expedition.state === 'riding' || this.expedition.state === 'paused' || this.expedition.state === 'crashing') {
+    if (
+      this.expedition.state === 'riding' ||
+      this.expedition.state === 'paused' ||
+      this.expedition.state === 'crashing' ||
+      this.expedition.state === 'cutscene'
+    ) {
       return;
     }
     this.audio.unlock();
@@ -1059,13 +1209,18 @@ export class Game3D {
     this.ui.closeDailyLaunchCard();
     this.ui.closeBuildDock();
     this.ui.hideCompletion();
+    this.ui.hideCutsceneOverlay();
+    this.ui.hideFernSpeech();
+    this.character.setCutsceneMood('none');
     this.village.setBuildMode(false);
     document.body.classList.remove('in-build', 'in-farm', 'boosting');
 
     if (!this.expedition.startNewExpedition()) return;
 
+    const activeProfile = this.expedition.account.settings.dailySpeedProfile;
+    const profileSpec = SPEED_PROFILES[activeProfile];
     this.rideDistance = 0;
-    this.currentRideSpeed = BASE_RIDE_SPEED * 0.72;
+    this.currentRideSpeed = profileSpec.startSpeed * 0.78;
     this.rideLateral = 0;
     this.rideBank = 0;
     this.rideJumpHeight = 0;
@@ -1080,12 +1235,7 @@ export class Game3D {
     this.wasInWater = false;
     this.currentBiome = 'meadow';
     this.crashTimer = 0;
-    this.rideHintFlags = {
-      steered: false,
-      jumped: false,
-      ducked: false,
-      boosted: false,
-    };
+    this.ui.setHazardPrompt(null);
 
     const dailySpec = this.dailyClient.getOverview().spec;
     this.endlessTrack.startNewExpedition(dailySpec.seed);
@@ -1126,11 +1276,484 @@ export class Game3D {
 
     this.audio.playBoost();
     this.thirdPersonCamera.addShake(0.16);
+    this.storyCountdownTimer = 0;
+    this.storyGoBannerTimer = 0;
+    this.ui.setStoryCountdown(null);
+    this.ui.setStoryKeyHud(null);
     this.ui.syncCentralPlayButton('pause');
-    this.ui.setLocation(`Daily #${dailySpec.routeNumber} · Emerald Meadow`);
-    this.ui.setRideContextHint('Steer lanes: A / D or ◀ ▶');
+    this.ui.setLocation(`Daily #${dailySpec.routeNumber} · ${profileSpec.label} · Emerald Meadow`);
+    this.ui.setRideContextHint(null);
     this.ui.setStatus('');
     document.body.classList.add('on-cart');
+  }
+
+  public startStoryRide(level: number, resumeFromCheckpoint = false): void {
+    if (
+      this.expedition.state === 'riding' ||
+      this.expedition.state === 'paused' ||
+      this.expedition.state === 'crashing' ||
+      this.expedition.state === 'cutscene'
+    ) {
+      return;
+    }
+    this.audio.unlock();
+    this.ui.closePanel();
+    this.ui.closePlayMenu();
+    this.ui.closeDailyLaunchCard();
+    this.ui.closeBuildDock();
+    this.ui.hideCompletion();
+    this.ui.hideCutsceneOverlay();
+    this.ui.hideFernSpeech();
+    this.character.setCutsceneMood('none');
+    this.village.setBuildMode(false);
+    document.body.classList.remove('in-build', 'in-farm', 'boosting');
+
+    const launch = this.expedition.startStoryExpedition(level, resumeFromCheckpoint);
+    if (!launch.ok) return;
+
+    const { levelSpec, storySeed, resumeDistanceMeters, collectedKeyIndices } = launch;
+    this.rideDistance = resumeDistanceMeters;
+    this.currentRideSpeed = SPEED_PROFILES.story.startSpeed * 0.78;
+    this.rideLateral = 0;
+    this.rideBank = 0;
+    this.rideJumpHeight = 0;
+    this.rideJumpVel = 0;
+    this.rideJumpBuffer = 0;
+    this.rideDuck = 0;
+    this.rideDuckLatch = 0;
+    this.activeBranchSide = 0;
+    this.branchLocked = false;
+    this.wasBoosting = false;
+    this.wasInTunnel = false;
+    this.wasInWater = false;
+    this.currentBiome = 'meadow';
+    this.crashTimer = 0;
+    this.ui.setHazardPrompt(null);
+
+    this.endlessTrack.startStoryLevel(storySeed, levelSpec.level, collectedKeyIndices);
+    if (resumeDistanceMeters > 0) {
+      this.endlessTrack.streamToDistance(resumeDistanceMeters);
+      this.endlessTrack.resetHazardsAroundCheckpoint(resumeDistanceMeters);
+    }
+
+    this.audio.resetRideAccumulators();
+    this.terrainCorridor.reset();
+    const seedNum = this.endlessTrack.getSeedNum();
+    this.terrainCorridor.syncChunks(this.endlessTrack.chunks, seedNum, resumeDistanceMeters, levelSpec.terrainBiome);
+    this.currentMacroBiome = levelSpec.terrainBiome;
+    this.currentBiomeWeights = this.buildForcedBiomeWeights(levelSpec.terrainBiome);
+    this.setWorldMode(resumeDistanceMeters > 65 ? 'deep' : 'launching');
+    this.environment.setWaterBoatMode(false);
+
+    this.environment.train.cartBodyPivot.attach(this.character.group);
+    this.character.group.position.set(0, 1.78, -0.14);
+    this.character.group.rotation.set(0, Math.PI, 0);
+    this.character.setBoarding(false, 1);
+    this.character.setRiding(true);
+    this.thirdPersonCamera.setRiding(true);
+
+    const sample0 = this.endlessTrack.sampleAtDistance(resumeDistanceMeters, 0);
+    const loco0 = this.endlessTrack.sampleAtDistance(resumeDistanceMeters + 4.35, 0);
+    this.environment.placeTrainTransform(
+      sample0.pos,
+      sample0.tangent,
+      sample0.right,
+      loco0.pos,
+      loco0.tangent,
+      loco0.right,
+      0,
+      0,
+      0,
+      false,
+      0,
+    );
+    this.character.setFacing(sample0.tangent);
+    this.thirdPersonCamera.alignBehind(sample0.tangent);
+    this.thirdPersonCamera.snapImmediate();
+
+    if (resumeDistanceMeters > 0) {
+      this.storyCountdownTimer = 2.1;
+      this.storyCountdownStep = 4;
+      this.storyGoBannerTimer = 0;
+    } else {
+      this.storyCountdownTimer = 0;
+      this.storyCountdownStep = 0;
+      this.storyGoBannerTimer = 0;
+      this.ui.setStoryCountdown(null);
+      this.audio.playBoost();
+      this.thirdPersonCamera.addShake(0.16);
+    }
+
+    this.refreshStoryKeyHud(levelSpec.level);
+    this.ui.syncCentralPlayButton('pause');
+    this.ui.setLocation(`Story Lv ${levelSpec.level} · ${levelSpec.name}`);
+    this.ui.setRideContextHint(
+      levelSpec.level === 0
+        ? 'Mine Camp Training: Space/W Jump · S Duck · A/D Steer'
+        : `Collect ${levelSpec.keysRequired} Keys to unlock the Gate!`,
+    );
+    this.ui.setStatus('');
+    document.body.classList.add('on-cart');
+  }
+
+  private respawnStoryAtCheckpoint(): void {
+    const res = this.expedition.finalizeStoryCheckpointCrash('crash');
+    void this.submitStoryLegReport(res.report);
+    const spec = getStoryLevelSpec(this.expedition.activeStoryLevel);
+    const resumeDist = res.resumeDistanceMeters;
+
+    this.rideDistance = resumeDist;
+    this.currentRideSpeed = SPEED_PROFILES.story.startSpeed * 0.78;
+    this.rideLateral = 0;
+    this.rideBank = 0;
+    this.rideJumpHeight = 0;
+    this.rideJumpVel = 0;
+    this.rideJumpBuffer = 0;
+    this.rideDuck = 0;
+    this.rideDuckLatch = 0;
+    this.activeBranchSide = 0;
+    this.branchLocked = false;
+    this.wasBoosting = false;
+    this.wasInTunnel = false;
+    this.wasInWater = false;
+    this.crashTimer = 0;
+    this.environment.train.resetSuspension();
+
+    this.endlessTrack.startStoryLevel(this.expedition.account.story.storySeed, spec.level, res.collectedKeyIndices);
+    if (resumeDist > 0) {
+      this.endlessTrack.streamToDistance(resumeDist);
+    }
+    this.endlessTrack.resetHazardsAroundCheckpoint(resumeDist);
+
+    this.terrainCorridor.reset();
+    this.terrainCorridor.syncChunks(this.endlessTrack.chunks, this.endlessTrack.getSeedNum(), resumeDist, spec.terrainBiome);
+    this.setWorldMode(resumeDist > 65 ? 'deep' : 'launching');
+
+    const sample = this.endlessTrack.sampleAtDistance(resumeDist, 0);
+    const loco = this.endlessTrack.sampleAtDistance(resumeDist + 4.35, 0);
+    this.environment.setWaterBoatMode(sample.isWater);
+    this.wasInWater = sample.isWater;
+    this.environment.placeTrainTransform(
+      sample.pos,
+      sample.tangent,
+      sample.right,
+      loco.pos,
+      loco.tangent,
+      loco.right,
+      0,
+      0,
+      0,
+      false,
+      0,
+    );
+    this.character.group.position.set(0, 1.78, -0.14);
+    this.character.group.rotation.set(0, Math.PI, 0);
+    this.character.setRiding(true);
+    this.character.setFacing(sample.tangent);
+    this.thirdPersonCamera.alignBehind(sample.tangent);
+    this.thirdPersonCamera.snapImmediate();
+
+    this.storyCountdownTimer = 2.1;
+    this.storyCountdownStep = 4;
+    this.storyGoBannerTimer = 0;
+    this.refreshStoryKeyHud(spec.level);
+    this.ui.syncCentralPlayButton('pause');
+    this.ui.showToast(
+      resumeDist > 0
+        ? `Checkpoint Restored (${resumeDist} m) · Keys kept!`
+        : 'Back at Start · Get Ready!',
+      'ok',
+    );
+  }
+
+  private handleStoryGateReached(): void {
+    const spec = getStoryLevelSpec(this.expedition.activeStoryLevel);
+    const collectedCount = this.expedition.account.story.collectedKeyIndices.length;
+
+    this.wasBoosting = false;
+    this.wasInWater = false;
+    this.storyCountdownTimer = 0;
+    this.storyGoBannerTimer = 0;
+    this.ui.setStoryCountdown(null);
+    this.ui.setStoryKeyHud(null);
+    this.ui.setRideContextHint(null);
+    this.ui.setHazardPrompt(null);
+    document.body.classList.remove('boosting', 'on-cart');
+    this.audio.updateRoll(0, 0, false, false, false, { active: false, biome: 'home' });
+    this.thirdPersonCamera.setFovOffset(0);
+    this.environment.setWaterBoatMode(false);
+    this.ui.syncCentralPlayButton('hidden');
+
+    if (collectedCount >= spec.keysRequired) {
+      const summary = this.expedition.completeStoryLevelRun();
+      void this.submitStoryLegReport(summary.report);
+      this.playStoryGateRescueCutscene(spec.level, summary);
+    } else {
+      const cp = this.expedition.finalizeStoryCheckpointCrash('crash');
+      void this.submitStoryLegReport(cp.report);
+      const totalGoldAfterCrash = this.expedition.account.totalGold;
+      this.expedition.state = 'results';
+      this.audio.playError();
+      this.ui.showStoryGateMissed(
+        {
+          level: spec.level,
+          levelName: spec.name,
+          keysCollected: collectedCount,
+          keysRequired: spec.keysRequired,
+          checkpointMeters: cp.resumeDistanceMeters,
+          goldEarned: totalGoldAfterCrash,
+        },
+        {
+          onRetryCheckpoint: () => {
+            this.cleanupRideToHomeBase();
+            this.startStoryRide(spec.level, cp.resumeDistanceMeters > 0);
+          },
+          onRestartLevel: () => {
+            this.cleanupRideToHomeBase();
+            this.startStoryRide(spec.level, false);
+          },
+          onReturnHome: () => {
+            this.ui.hideCompletion();
+            this.cleanupRideToHomeBase();
+          },
+        },
+      );
+    }
+  }
+
+  private playCutsceneAudioCue(cue: CutsceneSoundCue): void {
+    switch (cue) {
+      case 'fernGiggle':
+        this.audio.playFernGiggle();
+        break;
+      case 'baronGrumble':
+        this.audio.playBaronGrumble();
+        break;
+      case 'cageDrop':
+        this.audio.playCageDrop();
+        break;
+      case 'cageUnlock':
+        this.audio.playCageUnlock();
+        break;
+      case 'keySlot':
+        this.audio.playStoryKeyPickup();
+        break;
+    }
+  }
+
+  private playStoryIntroCutscene(onFinished: () => void): void {
+    if (this.cutsceneRunner.isActive()) {
+      this.cutsceneRunner.dispose();
+    }
+    this.audio.unlock();
+    this.ui.closePanel();
+    this.ui.closePlayMenu();
+    this.ui.closeDailyLaunchCard();
+    this.ui.closeBuildDock();
+    this.ui.hideCompletion();
+    this.ui.hideFernSpeech();
+    this.village.setBuildMode(false);
+    document.body.classList.remove('in-build', 'in-farm', 'boosting', 'on-cart');
+
+    this.endlessTrack.startStoryLevel(this.expedition.account.story.storySeed, 0, []);
+    this.terrainCorridor.reset();
+    this.terrainCorridor.syncChunks(this.endlessTrack.chunks, this.endlessTrack.getSeedNum(), 0, 'meadow');
+    this.setWorldMode('launching');
+    this.environment.setWaterBoatMode(false);
+
+    const sample0 = this.endlessTrack.sampleAtDistance(0, 0);
+    const loco0 = this.endlessTrack.sampleAtDistance(4.35, 0);
+    this.environment.placeTrainTransform(
+      sample0.pos,
+      sample0.tangent,
+      sample0.right,
+      loco0.pos,
+      loco0.tangent,
+      loco0.right,
+      0,
+      0,
+      0,
+      false,
+      0,
+    );
+
+    this.scene.attach(this.character.group);
+    this.character.setRiding(false);
+    this.character.setBoarding(false, 0);
+    this.grounded = true;
+    this.verticalVelocity = 0;
+
+    this.expedition.state = 'cutscene';
+    this.ui.syncCentralPlayButton('hidden');
+
+    const anchor = sample0.pos.clone();
+    anchor.y -= 0.14;
+    this.cutsceneRunner.start(
+      {
+        kind: 'intro',
+        level: 0,
+        anchor,
+        forward: sample0.tangent,
+        right: sample0.right,
+      },
+      {
+        onBeatStart: (beat, idx, total) => {
+          this.ui.showCutsceneOverlay(
+            beat.speaker,
+            beat.caption,
+            `STORY INTRO · ${idx + 1}/${total}`,
+            () => this.cutsceneRunner.skip(),
+          );
+        },
+        onSoundCue: (cue) => this.playCutsceneAudioCue(cue),
+        onCameraUpdate: (pos, lookAt) => {
+          this.camera.position.copy(pos);
+          this.camera.lookAt(lookAt);
+        },
+        onBoyUpdate: (worldPos, facing, mood, moveSpeed) => {
+          this.character.group.position.set(worldPos.x, worldPos.y + 1, worldPos.z);
+          this.character.setFacing(facing);
+          this.character.group.rotation.y = Math.atan2(-facing.x, -facing.z);
+          this.character.setCutsceneMood(mood);
+          this.character.update(1 / 60, { moveSpeed, grounded: true, verticalVelocity: 0, altitude: 0 });
+        },
+        onComplete: () => {
+          this.character.setCutsceneMood('none');
+          this.ui.hideCutsceneOverlay();
+          this.expedition.state = 'home';
+          onFinished();
+        },
+      },
+    );
+  }
+
+  private playStoryGateRescueCutscene(
+    level: number,
+    summary: ReturnType<ExpeditionController['completeStoryLevelRun']>,
+  ): void {
+    if (this.cutsceneRunner.isActive()) {
+      this.cutsceneRunner.dispose();
+    }
+    const spec = getStoryLevelSpec(level);
+    const gateSample = this.endlessTrack.sampleAtDistance(Math.max(0, spec.gateDistanceMeters - 1.5), 0);
+    const parkSample = this.endlessTrack.sampleAtDistance(Math.max(0, spec.gateDistanceMeters - 5.5), 0);
+    const locoSample = this.endlessTrack.sampleAtDistance(Math.max(0, spec.gateDistanceMeters - 1.2), 0);
+
+    this.environment.placeTrainTransform(
+      parkSample.pos,
+      parkSample.tangent,
+      parkSample.right,
+      locoSample.pos,
+      locoSample.tangent,
+      locoSample.right,
+      0,
+      0,
+      0,
+      false,
+      0,
+    );
+
+    this.scene.attach(this.character.group);
+    this.character.setRiding(false);
+    this.character.setBoarding(false, 0);
+    this.grounded = true;
+    this.verticalVelocity = 0;
+
+    this.expedition.state = 'cutscene';
+    this.ui.syncCentralPlayButton('hidden');
+    this.ui.hideFernSpeech();
+
+    const anchor = gateSample.pos.clone();
+    anchor.y -= 0.12;
+    this.cutsceneRunner.start(
+      {
+        kind: 'gate',
+        level: spec.level,
+        nextLevel: summary.nextLevel,
+        anchor,
+        forward: gateSample.tangent,
+        right: gateSample.right,
+        keyCount: Math.max(1, spec.keysRequired),
+      },
+      {
+        onBeatStart: (beat, idx, total) => {
+          this.ui.showCutsceneOverlay(
+            beat.speaker,
+            beat.caption,
+            `GATE RESCUE · ${idx + 1}/${total}`,
+            () => this.cutsceneRunner.skip(),
+          );
+        },
+        onSoundCue: (cue) => this.playCutsceneAudioCue(cue),
+        onCameraUpdate: (pos, lookAt) => {
+          this.camera.position.copy(pos);
+          this.camera.lookAt(lookAt);
+        },
+        onBoyUpdate: (worldPos, facing, mood, moveSpeed) => {
+          this.character.group.position.set(worldPos.x, worldPos.y + 1, worldPos.z);
+          this.character.setFacing(facing);
+          this.character.group.rotation.y = Math.atan2(-facing.x, -facing.z);
+          this.character.setCutsceneMood(mood);
+          this.character.update(1 / 60, { moveSpeed, grounded: true, verticalVelocity: 0, altitude: 0 });
+        },
+        onComplete: () => {
+          this.character.setCutsceneMood('none');
+          this.ui.hideCutsceneOverlay();
+          this.expedition.state = 'results';
+          this.audio.playLevelComplete();
+          this.ui.showStoryLevelComplete(summary, {
+            onNextLevel: () => {
+              this.cleanupRideToHomeBase();
+              if (summary.nextLevel !== null) {
+                this.startStoryRide(summary.nextLevel, false);
+              }
+            },
+            onReplayLevel: () => {
+              this.cleanupRideToHomeBase();
+              this.startStoryRide(summary.level, false);
+            },
+            onOpenStoryMap: () => {
+              this.cleanupRideToHomeBase();
+              this.ui.openPanel('story');
+            },
+            onReturnHome: () => {
+              this.ui.hideCompletion();
+              this.cleanupRideToHomeBase();
+            },
+          });
+        },
+      },
+    );
+  }
+
+  private refreshStoryKeyHud(level: number): void {
+    const spec = getStoryLevelSpec(level);
+    const target = this.endlessTrack.getStoryNextTarget(this.rideDistance);
+    const nextLabel = target
+      ? target.isGateTarget
+        ? `Gate: ${target.remainingMeters} m`
+        : `Next key: ${target.remainingMeters} m`
+      : `Gate: ${Math.max(0, Math.round(spec.gateDistanceMeters - this.rideDistance))} m`;
+    this.ui.setStoryKeyHud({
+      visible: true,
+      level: spec.level,
+      levelName: spec.name,
+      keysRequired: spec.keysRequired,
+      collectedKeyIndices: this.expedition.account.story.collectedKeyIndices,
+      nextTargetLabel: nextLabel,
+    });
+  }
+
+  private buildForcedBiomeWeights(biome: TerrainBiomeId): BiomeWeights {
+    return {
+      meadow: biome === 'meadow' ? 1 : 0,
+      forest: biome === 'forest' ? 1 : 0,
+      canyon: biome === 'canyon' ? 1 : 0,
+      crystalCavern: biome === 'crystal-cavern' ? 1 : 0,
+      frozen: biome === 'frozen' ? 1 : 0,
+      foundry: biome === 'foundry' ? 1 : 0,
+      dominant: biome,
+    };
   }
 
   private pauseEndlessRide(openMenu = true): void {
@@ -1139,6 +1762,7 @@ export class Game3D {
     this.audio.updateRoll(0, 0, false, false, false, { active: false, biome: 'paused' });
     this.wasBoosting = false;
     this.ui.setRideContextHint(null);
+    this.ui.setHazardPrompt(null);
     document.body.classList.remove('boosting');
     this.ui.syncCentralPlayButton('play');
     if (openMenu) {
@@ -1154,10 +1778,11 @@ export class Game3D {
   }
 
   private triggerCrashSequence(ev: EndlessCollisionEvent): void {
-    this.crashTimer = 1.05;
+    this.crashTimer = this.expedition.runMode === 'story' ? 0.85 : 1.05;
     this.crashDir = Math.random() < 0.5 ? -1 : 1;
     this.wasBoosting = false;
     this.ui.setRideContextHint(null);
+    this.ui.setHazardPrompt(null);
     document.body.classList.remove('boosting');
     this.thirdPersonCamera.addShake(0.95);
     this.character.triggerHit();
@@ -1176,7 +1801,12 @@ export class Game3D {
   private showResultsScreen(summary: ExpeditionSummary): void {
     this.wasBoosting = false;
     this.wasInWater = false;
+    this.storyCountdownTimer = 0;
+    this.storyGoBannerTimer = 0;
+    this.ui.setStoryCountdown(null);
+    this.ui.setStoryKeyHud(null);
     this.ui.setRideContextHint(null);
+    this.ui.setHazardPrompt(null);
     document.body.classList.remove('boosting', 'on-cart');
     this.audio.updateRoll(0, 0, false, false, false, { active: false, biome: 'home' });
     this.thirdPersonCamera.setFovOffset(0);
@@ -1186,6 +1816,7 @@ export class Game3D {
     const overview = this.dailyClient.getOverview();
     const spec = overview.spec;
     const durationSec = this.expedition.getRunElapsedSec();
+    const activeProfile = this.expedition.account.settings.dailySpeedProfile;
 
     const renderCard = (dailyResult: Awaited<ReturnType<DailyClient['submitDailyRun']>> | null) => {
       if (this.expedition.state !== 'results') return;
@@ -1218,6 +1849,7 @@ export class Game3D {
         runId: summary.runId,
         dateKey: spec.dateKey,
         seed: this.endlessTrack.getCurrentSeed() || spec.seed,
+        speedProfile: activeProfile,
         distanceMeters: summary.distanceMeters,
         durationSec,
         goldCollected: summary.goldCollected,
@@ -1236,6 +1868,12 @@ export class Game3D {
   }
 
   private cleanupRideToHomeBase(): void {
+    const wasStoryRun = this.expedition.runMode === 'story';
+    if (this.cutsceneRunner.isActive()) {
+      this.cutsceneRunner.dispose();
+    }
+    this.ui.hideCutsceneOverlay();
+    this.character.setCutsceneMood('none');
     this.scene.attach(this.character.group);
     const homeGround = this.environment.getGroundHeight(0, 2.4);
     this.character.group.position.set(0, 1 + homeGround, 2.4);
@@ -1263,12 +1901,18 @@ export class Game3D {
 
     this.endlessTrack.reset();
     this.terrainCorridor.reset();
+    this.storyCountdownTimer = 0;
+    this.storyGoBannerTimer = 0;
+    this.ui.setStoryCountdown(null);
+    this.ui.setStoryKeyHud(null);
+    this.ui.setHazardPrompt(null);
     this.currentMacroBiome = 'meadow';
     this.currentBiomeWeights = evaluateBiomeWeightsAtDistance(0, this.endlessTrack.getSeedNum());
     this.setWorldMode('home');
     this.environment.setWaterBoatMode(false);
     this.environment.placeCart(0);
     this.thirdPersonCamera.setRiding(false);
+    this.thirdPersonCamera.snapImmediate();
 
     this.expedition.completeReturnToHome();
     this.syncAccountState(this.expedition.account);
@@ -1277,6 +1921,19 @@ export class Game3D {
     this.ui.setControlsHint('WASD to move • Shift to run • Space to jump • E to interact • ▶ Central Play Menu');
     this.ui.setStatus('');
     this.interactCooldown = 0.4;
+
+    if (wasStoryRun) {
+      const st = this.expedition.account.story;
+      this.ui.showFernSpeech(
+        getMenuFernLine({
+          highestUnlockedLevel: st.highestUnlockedLevel,
+          currentLevel: st.currentLevel,
+          collectedKeysCount: st.collectedKeyIndices.length,
+          freeRideUnlocked: st.freeRideUnlocked,
+        }),
+        3.2,
+      );
+    }
   }
 
   private applyBranchSteerInput(dir: -1 | 1): void {
@@ -1407,6 +2064,14 @@ export class Game3D {
     const onKeyDown = (e: KeyboardEvent) => {
       this.audio.unlock();
 
+      if (this.cutsceneRunner.isActive()) {
+        if (!e.repeat && (e.code === 'Escape' || e.code === 'Space' || e.code === 'Enter')) {
+          e.preventDefault();
+          this.cutsceneRunner.skip();
+        }
+        return;
+      }
+
       if (e.code === 'Escape' || e.code === 'KeyP') {
         if (!e.repeat) {
           if (this.ui.isPlayMenuOpen()) {
@@ -1439,7 +2104,7 @@ export class Game3D {
 
       if (e.code === 'KeyM' && !e.repeat) {
         const muted = this.audio.toggleMute();
-        this.ui.setMutedIcon(muted);
+        this.expedition.updateSettings({ soundEnabled: !muted });
         return;
       }
 
@@ -1782,6 +2447,12 @@ export class Game3D {
     );
     const rideTelemetry = this.updateExpedition(dt);
     this.ui.updateFloatingTexts(dt);
+    this.ui.updateFernSpeech(dt);
+
+    const inCutscene = this.expedition.state === 'cutscene' && this.cutsceneRunner.isActive();
+    if (inCutscene) {
+      this.cutsceneRunner.update(dt);
+    }
 
     const canWalk =
       this.expedition.state === 'home' ||
@@ -1870,7 +2541,7 @@ export class Game3D {
 
     const altitude = Math.max(0, this.character.group.position.y - floorY);
 
-    if (!isPaused) {
+    if (!isPaused && !inCutscene) {
       this.character.update(dt, {
         moveSpeed: canWalk ? actualSpeed : 0,
         grounded: this.grounded,
@@ -1939,6 +2610,10 @@ export class Game3D {
       this.expedition.state === 'crashing';
 
     const branchInfo = this.getBranchUiState();
+    const storyGateDist =
+      this.expedition.runMode === 'story'
+        ? getStoryLevelSpec(this.expedition.activeStoryLevel).gateDistanceMeters
+        : 0;
     this.ui.updateRideHud(
       this.expedition.runStats,
       this.expedition.comboMultiplier,
@@ -1950,9 +2625,11 @@ export class Game3D {
       inRide,
       branchInfo,
       dt,
+      this.expedition.runMode,
+      storyGateDist,
     );
 
-    if (!isPaused) {
+    if (!isPaused && !inCutscene) {
       this.thirdPersonCamera.update(dt);
     }
 
@@ -2016,7 +2693,9 @@ export class Game3D {
       this.expedition.state === 'crashing';
     const seedNum = this.endlessTrack.getSeedNum();
     const weights = inRideState
-      ? evaluateBiomeWeightsAtDistance(this.rideDistance, seedNum)
+      ? this.expedition.runMode === 'story'
+        ? this.buildForcedBiomeWeights(getStoryLevelSpec(this.expedition.activeStoryLevel).terrainBiome)
+        : evaluateBiomeWeightsAtDistance(this.rideDistance, seedNum)
       : evaluateBiomeWeightsAtDistance(0, seedNum);
     this.currentBiomeWeights = weights;
     this.currentMacroBiome = weights.dominant;
@@ -2106,8 +2785,13 @@ export class Game3D {
         () => {},
         () => {},
         () => {},
+        this.currentRideSpeed,
       );
-      this.terrainCorridor.syncChunks(this.endlessTrack.chunks, this.endlessTrack.getSeedNum(), this.rideDistance);
+      const forcedBiome =
+        this.expedition.runMode === 'story'
+          ? getStoryLevelSpec(this.expedition.activeStoryLevel).terrainBiome
+          : undefined;
+      this.terrainCorridor.syncChunks(this.endlessTrack.chunks, this.endlessTrack.getSeedNum(), this.rideDistance, forcedBiome);
       this.updateAtmosphere(
         dt,
         sample.biome === 'bridge' ? 1 : 0,
@@ -2115,9 +2799,25 @@ export class Game3D {
         sample.isWater ? 1 : 0,
       );
       if (this.crashTimer <= 0) {
-        const summary = this.expedition.finalizeCollisionToResults();
-        this.showResultsScreen(summary);
+        if (this.expedition.runMode === 'story') {
+          this.respawnStoryAtCheckpoint();
+        } else {
+          const summary = this.expedition.finalizeCollisionToResults();
+          this.showResultsScreen(summary);
+        }
       }
+      return { speed: 0, turn: 0, pitch: 0 };
+    }
+
+    if (this.expedition.state === 'cutscene') {
+      const cutsceneBiome =
+        this.cutsceneRunner.getKind() === 'gate'
+          ? getStoryLevelSpec(this.expedition.activeStoryLevel).terrainBiome
+          : 'meadow';
+      this.currentMacroBiome = cutsceneBiome;
+      this.currentBiomeWeights = this.buildForcedBiomeWeights(cutsceneBiome);
+      this.updateAtmosphere(dt, 0, 0, 0);
+      this.audio.updateRoll(dt, 0, false, false, false, { active: false, biome: 'home' });
       return { speed: 0, turn: 0, pitch: 0 };
     }
 
@@ -2138,6 +2838,76 @@ export class Game3D {
         pitch: 0,
       });
       return { speed: 0, turn: 0, pitch: 0 };
+    }
+
+    // Brief 3-2-1 countdown when resuming Story Mode at a checkpoint
+    if (this.storyCountdownTimer > 0) {
+      this.storyCountdownTimer = Math.max(0, this.storyCountdownTimer - dt);
+      const step = Math.max(1, Math.ceil(this.storyCountdownTimer / 0.7));
+      if (this.storyCountdownTimer > 0 && step !== this.storyCountdownStep) {
+        this.storyCountdownStep = step;
+        this.audio.playCountdownBeep(false);
+        this.ui.setStoryCountdown(String(step));
+      }
+      const sampleIdle = this.endlessTrack.sampleAtDistance(this.rideDistance, 0);
+      const locoIdle = this.endlessTrack.sampleAtDistance(this.rideDistance + 4.35, 0);
+      this.environment.placeTrainTransform(
+        sampleIdle.pos,
+        sampleIdle.tangent,
+        sampleIdle.right,
+        locoIdle.pos,
+        locoIdle.tangent,
+        locoIdle.right,
+        0,
+        0,
+        0,
+        false,
+        0,
+      );
+      this.endlessTrack.update(
+        dt,
+        this.rideDistance,
+        false,
+        0,
+        0,
+        0,
+        0,
+        _magnetTarget,
+        1,
+        false,
+        () => {},
+        () => {},
+        () => {},
+        () => {},
+        () => {},
+        0,
+      );
+      const forcedBiome =
+        this.expedition.runMode === 'story'
+          ? getStoryLevelSpec(this.expedition.activeStoryLevel).terrainBiome
+          : undefined;
+      this.terrainCorridor.syncChunks(this.endlessTrack.chunks, this.endlessTrack.getSeedNum(), this.rideDistance, forcedBiome);
+      this.updateAtmosphere(
+        dt,
+        sampleIdle.biome === 'bridge' ? 1 : 0,
+        sampleIdle.isTunnel ? 1 : 0,
+        sampleIdle.isWater ? 1 : 0,
+      );
+      if (this.storyCountdownTimer <= 0) {
+        this.storyCountdownStep = 0;
+        this.audio.playCountdownBeep(true);
+        this.audio.playBoost();
+        this.ui.setStoryCountdown('GO!');
+        this.storyGoBannerTimer = 0.55;
+      }
+      return { speed: 0, turn: 0, pitch: 0 };
+    }
+
+    if (this.storyGoBannerTimer > 0) {
+      this.storyGoBannerTimer = Math.max(0, this.storyGoBannerTimer - dt);
+      if (this.storyGoBannerTimer === 0) {
+        this.ui.setStoryCountdown(null);
+      }
     }
 
     // 1. Sample current track frame & manage branch fork selection
@@ -2165,19 +2935,16 @@ export class Game3D {
       -1,
       1,
     );
-    if (Math.abs(steerAxis) > 0.25) this.rideHintFlags.steered = true;
     const targetLateral = steerAxis * 1.05;
     this.rideLateral = THREE.MathUtils.damp(this.rideLateral, targetLateral, 12, dt);
 
     // 3. Duck & Jump Physics
     if (this.rideDuckLatch > 0) this.rideDuckLatch = Math.max(0, this.rideDuckLatch - dt);
     const wantsDuck = this.input.backward || this.touchRideInput.duck || this.rideDuckLatch > 0;
-    if (wantsDuck) this.rideHintFlags.ducked = true;
     this.rideDuck = THREE.MathUtils.damp(this.rideDuck, wantsDuck ? 1 : 0, 18, dt);
 
     if (this.rideJumpBuffer > 0) this.rideJumpBuffer = Math.max(0, this.rideJumpBuffer - dt);
     if (this.rideJumpBuffer > 0 && this.rideJumpHeight <= 0.04) {
-      this.rideHintFlags.jumped = true;
       this.rideJumpVel = 9.6;
       this.rideJumpBuffer = 0;
       this.rideDuckLatch = 0;
@@ -2204,10 +2971,9 @@ export class Game3D {
       }
     }
 
-    // 4. Boost & Distance-Scaled Speed Regulation
+    // 4. Boost & Distance-Scaled Speed Regulation (per SpeedProfile)
     const wantsBoost = this.input.run || this.touchRideInput.boost;
     const boosting = this.expedition.updateRideTimers(dt, wantsBoost);
-    if (boosting) this.rideHintFlags.boosted = true;
     if (boosting && !this.wasBoosting) {
       this.audio.playBoost();
       this.thirdPersonCamera.addShake(0.22);
@@ -2215,31 +2981,19 @@ export class Game3D {
     this.wasBoosting = boosting;
     document.body.classList.toggle('boosting', boosting);
 
-    // Contextual just-in-time hints during early kilometers, then auto-clear
-    if (this.rideDistance > 165) {
-      this.ui.setRideContextHint(null);
-    } else if (!this.rideHintFlags.steered && this.rideDistance < 45) {
-      this.ui.setRideContextHint('Steer lanes: A / D or ◀ ▶');
-    } else if (!this.rideHintFlags.jumped && this.rideDistance >= 45 && this.rideDistance < 85) {
-      this.ui.setRideContextHint('Jump barriers: Space / W');
-    } else if (!this.rideHintFlags.ducked && this.rideDistance >= 85 && this.rideDistance < 125) {
-      this.ui.setRideContextHint('Duck low beams: S / ▼');
-    } else if (!this.rideHintFlags.boosted && this.rideDistance >= 125) {
-      this.ui.setRideContextHint('Turbo boost: Hold Shift');
-    } else {
-      this.ui.setRideContextHint(null);
-    }
-
-    const cartLvlBonus = (this.expedition.account.upgrades.cartLevel - 1) * 1.1;
-    const boostLvlBonus = (this.expedition.account.upgrades.boostLevel - 1) * 1.4;
-    const waterLvlBonus = preSample.isWater ? (this.expedition.account.upgrades.waterBoatLevel - 1) * 1.2 : 0;
-    const slopeBoost = preSample.slopeY < -0.09 ? WATER_FLUME_BONUS : preSample.slopeY > 0.09 ? -2.0 : 0;
-    const baseDistSpeed = Math.min(MAX_BASE_SPEED, BASE_RIDE_SPEED + this.rideDistance * 0.0022) + cartLvlBonus;
-    const targetSpeed =
-      baseDistSpeed +
-      slopeBoost +
-      waterLvlBonus +
-      (boosting ? BOOST_BONUS_SPEED + boostLvlBonus : 0);
+    const targetSpeed = computeRideTargetSpeed({
+      profileId:
+        this.expedition.runMode === 'story'
+          ? 'story'
+          : this.expedition.account.settings.dailySpeedProfile,
+      storyLevel: this.expedition.activeStoryLevel,
+      distanceMeters: this.rideDistance,
+      boosting,
+      cartLevel: this.expedition.account.upgrades.cartLevel,
+      waterBoatLevel: this.expedition.account.upgrades.waterBoatLevel,
+      isWater: preSample.isWater,
+      slopeY: preSample.slopeY,
+    });
 
     this.currentRideSpeed = THREE.MathUtils.damp(this.currentRideSpeed, targetSpeed, 5.2, dt);
 
@@ -2399,7 +3153,7 @@ export class Game3D {
         this.expedition.registerMiss(optional);
       },
       (hazardEv) => {
-        if (this.expedition.beginCrash(hazardEv.label)) {
+        if (this.expedition.beginCrash(hazardEv.failReason)) {
           this.triggerCrashSequence(hazardEv);
         }
       },
@@ -2412,8 +3166,54 @@ export class Game3D {
       () => {
         this.expedition.registerWaterSectionCleared();
       },
+      this.currentRideSpeed,
+      {
+        onTelegraph: (action) => {
+          this.audio.playTelegraphTick(action);
+        },
+        onTelegraphHud: (hud) => {
+          if (!hud) {
+            this.ui.setHazardPrompt(null);
+            return;
+          }
+          const clears = this.expedition.account.tutorialClears[hud.action] ?? 0;
+          this.ui.setHazardPrompt(clears < 3 ? hud : null);
+        },
+        onHazardCleared: (ev) => {
+          this.expedition.recordHazardClear(ev.action);
+          this.audio.playHazardClear(ev.action);
+          this.ui.triggerHazardClearRing(ev.cssColor);
+        },
+        onStoryKeyCollected: (ev) => {
+          const collectedRes = this.expedition.collectStoryKey(ev.keyIndex, ev.worldDist);
+          if (collectedRes.isNew) {
+            this.audio.playStoryKeyPickup();
+            this.character.triggerCelebrate();
+            this.ui.flashStoryKeySlot(ev.keyIndex);
+            const screen = this.projectToScreen(ev.worldPos);
+            this.ui.spawnFloatingText(
+              screen.x,
+              screen.y,
+              `KEY ${collectedRes.totalCollected}/${collectedRes.totalRequired}! CHECKPOINT`,
+              '#fde047',
+            );
+            this.ui.showFernSpeech(
+              getKeyPickupLine(collectedRes.totalCollected, collectedRes.totalRequired),
+              3.0,
+            );
+            this.refreshStoryKeyHud(this.expedition.activeStoryLevel);
+          }
+        },
+        onStoryGateReached: () => {
+          this.handleStoryGateReached();
+        },
+      },
     );
-    this.terrainCorridor.syncChunks(this.endlessTrack.chunks, this.endlessTrack.getSeedNum(), this.rideDistance);
+    const forcedBiome =
+      this.expedition.runMode === 'story'
+        ? getStoryLevelSpec(this.expedition.activeStoryLevel).terrainBiome
+        : undefined;
+    this.terrainCorridor.syncChunks(this.endlessTrack.chunks, this.endlessTrack.getSeedNum(), this.rideDistance, forcedBiome);
 
     if (approach && approach.distance < 9.5) {
       const targetReachSide = THREE.MathUtils.clamp(approach.relativeSide * 1.15, -1, 1);
@@ -2431,7 +3231,13 @@ export class Game3D {
     this.hudClock += dt;
     if (this.hudClock >= 0.25) {
       this.hudClock = 0;
-      this.ui.setLocation(`${resolveRideBiomeTag(this.currentBiome, this.currentMacroBiome)} · ${Math.floor(this.rideDistance)} m`);
+      if (this.expedition.runMode === 'story') {
+        const spec = getStoryLevelSpec(this.expedition.activeStoryLevel);
+        this.ui.setLocation(`Story Lv ${spec.level} · ${spec.name} · ${Math.floor(this.rideDistance)} m`);
+        this.refreshStoryKeyHud(spec.level);
+      } else {
+        this.ui.setLocation(`${resolveRideBiomeTag(this.currentBiome, this.currentMacroBiome)} · ${Math.floor(this.rideDistance)} m`);
+      }
     }
 
     return { speed: this.currentRideSpeed, turn: turnRate, pitch };
@@ -2520,6 +3326,10 @@ export class Game3D {
     this.village.dispose();
     this.character.dispose();
     this.environment.dispose();
+    this.cutsceneRunner?.dispose();
+    this.fernRig?.dispose();
+    this.baronRig?.dispose();
+    this.prisonCageRig?.dispose();
     this.ui.dispose();
     this.postfx?.dispose();
     this.atmosphereParticles?.dispose();

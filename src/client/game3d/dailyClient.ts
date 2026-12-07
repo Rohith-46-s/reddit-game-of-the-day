@@ -18,7 +18,13 @@ import {
   type DailyMedal,
 } from '../../shared/daily';
 
-const LOCAL_DAILY_KEY = 'mine_coaster_daily_local_v1';
+import {
+  DEFAULT_DAILY_SPEED_PROFILE,
+  isValidDailySpeedProfileId,
+  type DailySpeedProfileId,
+} from '../../shared/speedProfile';
+
+const localDailyKey = (profile: DailySpeedProfileId) => `mine_coaster_daily_local_v2_${profile}`;
 
 interface LocalDailyCache {
   streak: number;
@@ -31,7 +37,7 @@ interface LocalDailyCache {
   dailyBestMedal: DailyMedal;
 }
 
-function readLocalDailyCache(dateKey: string): LocalDailyCache {
+function readLocalDailyCache(dateKey: string, profile: DailySpeedProfileId): LocalDailyCache {
   const fallback: LocalDailyCache = {
     streak: 0,
     bestStreak: 0,
@@ -43,7 +49,7 @@ function readLocalDailyCache(dateKey: string): LocalDailyCache {
     dailyBestMedal: 'none',
   };
   try {
-    const raw = window.localStorage.getItem(LOCAL_DAILY_KEY);
+    const raw = window.localStorage.getItem(localDailyKey(profile));
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<LocalDailyCache>;
     const prevDate = getPreviousDateKey(dateKey);
@@ -65,9 +71,9 @@ function readLocalDailyCache(dateKey: string): LocalDailyCache {
   }
 }
 
-function writeLocalDailyCache(cache: LocalDailyCache): void {
+function writeLocalDailyCache(profile: DailySpeedProfileId, cache: LocalDailyCache): void {
   try {
-    window.localStorage.setItem(LOCAL_DAILY_KEY, JSON.stringify(cache));
+    window.localStorage.setItem(localDailyKey(profile), JSON.stringify(cache));
   } catch {
     // Ignore private-mode storage failures
   }
@@ -88,16 +94,19 @@ async function fetchJsonSafe<T>(url: string, init?: RequestInit): Promise<T | nu
 
 export class DailyClient {
   private overview: DailyOverviewResponse;
+  private activeProfile: DailySpeedProfileId;
 
-  constructor() {
+  constructor(initialProfile: DailySpeedProfileId = DEFAULT_DAILY_SPEED_PROFILE) {
+    this.activeProfile = initialProfile;
     const spec = getDailyChallengeSpec();
-    const local = readLocalDailyCache(spec.dateKey);
+    const local = readLocalDailyCache(spec.dateKey, this.activeProfile);
     this.overview = {
       connectedToReddit: false,
       username: null,
       snoovatarUrl: null,
       subredditName: null,
       postId: null,
+      speedProfile: this.activeProfile,
       spec,
       streak: local.streak,
       bestStreak: local.bestStreak,
@@ -122,20 +131,60 @@ export class DailyClient {
     };
   }
 
+  public getSpeedProfile(): DailySpeedProfileId {
+    return this.activeProfile;
+  }
+
+  public setSpeedProfile(profile: DailySpeedProfileId): DailyOverviewResponse {
+    this.activeProfile = profile;
+    const spec = getDailyChallengeSpec();
+    const local = readLocalDailyCache(spec.dateKey, profile);
+    this.overview = {
+      ...this.overview,
+      speedProfile: profile,
+      spec,
+      streak: local.streak,
+      bestStreak: local.bestStreak,
+      playedToday: local.lastDate === spec.dateKey,
+      dailyBestScore: local.dailyBestScore,
+      dailyBestDistance: local.dailyBestDistance,
+      dailyBestMedal: local.dailyBestMedal,
+      totalDailyRuns: local.totalDailyRuns,
+      totalRidersToday: local.dailyBestScore > 0 ? 1 : 0,
+      userRank: local.dailyBestScore > 0 ? 1 : null,
+      leaderboard:
+        local.dailyBestScore > 0
+          ? [
+              {
+                username: this.overview.username ?? 'You (Local)',
+                score: local.dailyBestScore,
+                distanceMeters: local.dailyBestDistance,
+                medal: local.dailyBestMedal,
+              },
+            ]
+          : [],
+    };
+    return this.overview;
+  }
+
   public getOverview(): DailyOverviewResponse {
     return this.overview;
   }
 
-  public async refreshOverview(): Promise<DailyOverviewResponse> {
-    const remote = await fetchJsonSafe<DailyOverviewResponse>('/api/daily');
+  public async refreshOverview(profile: DailySpeedProfileId = this.activeProfile): Promise<DailyOverviewResponse> {
+    this.activeProfile = profile;
+    const remote = await fetchJsonSafe<DailyOverviewResponse>(
+      `/api/daily?profile=${encodeURIComponent(profile)}`,
+    );
     if (remote && remote.spec && typeof remote.spec.dateKey === 'string') {
       this.overview = remote;
       return this.overview;
     }
     const spec = getDailyChallengeSpec();
-    const local = readLocalDailyCache(spec.dateKey);
+    const local = readLocalDailyCache(spec.dateKey, profile);
     this.overview = {
       ...this.overview,
+      speedProfile: profile,
       spec,
       streak: local.streak,
       bestStreak: local.bestStreak,
@@ -149,12 +198,16 @@ export class DailyClient {
   }
 
   public async submitDailyRun(telemetry: DailySubmitRequest): Promise<DailySubmitResponse> {
+    const profile = isValidDailySpeedProfileId(telemetry.speedProfile)
+      ? telemetry.speedProfile
+      : this.activeProfile;
+    const payload: DailySubmitRequest = { ...telemetry, speedProfile: profile };
     const dateKey = getUtcDateKey();
     const spec = this.overview.spec.dateKey === dateKey ? this.overview.spec : getDailyChallengeSpec(dateKey);
 
     // Always update local daily cache so offline / standalone local preview works identically
-    const local = readLocalDailyCache(dateKey);
-    const localCheck = validateAndScoreDailyRun(telemetry);
+    const local = readLocalDailyCache(dateKey, profile);
+    const localCheck = validateAndScoreDailyRun(payload);
     const prevLast = local.lastDate;
     const nextLocalStreak =
       prevLast === dateKey ? Math.max(1, local.streak) : prevLast === getPreviousDateKey(dateKey) ? local.streak + 1 : 1;
@@ -164,7 +217,7 @@ export class DailyClient {
     const bestDist = Math.max(local.dailyBestDistance, localCheck.distanceMeters);
     const bestMedal = computeDailyMedal(bestDist, bestScore);
 
-    writeLocalDailyCache({
+    writeLocalDailyCache(profile, {
       streak: nextLocalStreak,
       bestStreak: nextBestStreak,
       lastDate: dateKey,
@@ -178,12 +231,13 @@ export class DailyClient {
     const remote = await fetchJsonSafe<DailySubmitResponse>('/api/daily/submit', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(telemetry),
+      body: JSON.stringify(payload),
     });
 
     if (remote && remote.ok) {
       this.overview = {
         ...this.overview,
+        speedProfile: profile,
         spec,
         streak: remote.streak,
         bestStreak: remote.bestStreak,
@@ -211,6 +265,7 @@ export class DailyClient {
     ];
     this.overview = {
       ...this.overview,
+      speedProfile: profile,
       spec,
       streak: nextLocalStreak,
       bestStreak: nextBestStreak,
@@ -225,6 +280,7 @@ export class DailyClient {
 
     return {
       ok: true,
+      speedProfile: profile,
       validatedScore: localCheck.score,
       validatedDistance: localCheck.distanceMeters,
       medal: localCheck.medal,
@@ -240,6 +296,7 @@ export class DailyClient {
         score: localCheck.score,
         medal: localCheck.medal,
         streak: nextLocalStreak,
+        speedProfile: profile,
       }),
     };
   }

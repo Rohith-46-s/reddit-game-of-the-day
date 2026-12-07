@@ -13,10 +13,47 @@ import {
 import {
   BrowserPersistenceAdapter,
   PlacedBuildingSave,
+  PlayerSettingsSave,
   SaveAccountData,
   SaveStorageAdapter,
   sanitizeSaveData,
 } from './storage';
+import type { HazardAction } from './hazardLanguage';
+import {
+  STORY_LEVELS,
+  StoryLevelSpec,
+  createNewStorySeed,
+  deriveStoryLevelSeed,
+  getStoryLevelSpec,
+} from '../../shared/story/levels';
+import {
+  createStoryCheckpointState,
+  getCheckpointResumeDistance,
+  recordKeyCheckpoint,
+} from '../../shared/story/keys';
+import type {
+  StoryKeyPickupClaim,
+  StoryProgressState,
+  StoryRunOutcome,
+  StoryRunReport,
+} from '../../shared/story/validate';
+
+export type RunMode = 'daily' | 'story' | 'free';
+
+export interface StoryLevelCompletionSummary {
+  level: number;
+  levelName: string;
+  elapsedSec: number;
+  keysCollected: number;
+  keysRequired: number;
+  goldCollected: number;
+  diamondsCollected: number;
+  distanceMeters: number;
+  bestDistanceForLevel: number;
+  nextLevel: number | null;
+  freeRideUnlocked: boolean;
+  report: StoryRunReport;
+}
 
 export type ExpeditionState =
   | 'home'
@@ -27,7 +64,8 @@ export type ExpeditionState =
   | 'results'
   | 'exploring'
   | 'build'
-  | 'farm';
+  | 'farm'
+  | 'cutscene';
 
 export type ResourceKind = 'orange' | 'emerald' | 'blue';
 export type RideCollectibleKind = 'gold' | 'diamond' | 'shard' | 'treasure';
@@ -130,7 +168,12 @@ export class ExpeditionController {
   };
 
   public coins = 0;
+  public runMode: RunMode = 'daily';
+  public activeStoryLevel = 0;
   private runStartedAtMs = Date.now();
+  private storyLegStartDistanceMeters = 0;
+  private storyLegPriorKeyIndices: number[] = [];
+  private storyLegPickups: StoryKeyPickupClaim[] = [];
   private lastSummary: ExpeditionSummary | null = null;
   private onAccountChanged: ((account: SaveAccountData) => void) | null = null;
 
@@ -247,16 +290,278 @@ export class ExpeditionController {
     return Math.min(1.8, bonus);
   }
 
-  public startNewExpedition(): boolean {
+  public startNewExpedition(mode: 'daily' | 'free' = 'daily'): boolean {
     if (this.state === 'riding' || this.state === 'paused' || this.state === 'crashing') {
       return false;
     }
+    this.runMode = mode;
     this.progress = 0;
     this.stationIndex = 0;
     this.resetRunStats();
     this.runStartedAtMs = Date.now();
     this.state = 'riding';
     return true;
+  }
+
+  public startStoryExpedition(
+    level: number,
+    resumeFromCheckpoint = false,
+  ): {
+    ok: boolean;
+    levelSpec: StoryLevelSpec;
+    storySeed: string;
+    resumeDistanceMeters: number;
+    collectedKeyIndices: number[];
+  } {
+    const clampedLevel = Math.max(0, Math.min(STORY_LEVELS.length - 1, Math.floor(level)));
+    const spec = getStoryLevelSpec(clampedLevel);
+    if (this.state === 'riding' || this.state === 'paused' || this.state === 'crashing') {
+      return {
+        ok: false,
+        levelSpec: spec,
+        storySeed: this.account.story.storySeed,
+        resumeDistanceMeters: 0,
+        collectedKeyIndices: [...this.account.story.collectedKeyIndices],
+      };
+    }
+
+    if (!this.account.story.storySeed) {
+      this.account.story.storySeed = createNewStorySeed();
+    }
+
+    const switchingLevels = this.account.story.currentLevel !== clampedLevel;
+    if (switchingLevels || !resumeFromCheckpoint) {
+      this.account.story.currentLevel = clampedLevel;
+      this.account.story.collectedKeyIndices = [];
+      this.account.story.checkpointDistanceMeters = 0;
+      this.persist();
+    }
+
+    const cpState = createStoryCheckpointState(clampedLevel, this.account.story.collectedKeyIndices);
+    const resumeDistanceMeters = resumeFromCheckpoint ? getCheckpointResumeDistance(cpState) : 0;
+
+    this.runMode = 'story';
+    this.activeStoryLevel = clampedLevel;
+    this.progress = 0;
+    this.stationIndex = 0;
+    this.resetRunStats();
+    this.runStats.distanceMeters = resumeDistanceMeters;
+    this.runStartedAtMs = Date.now();
+    this.storyLegStartDistanceMeters = resumeDistanceMeters;
+    this.storyLegPriorKeyIndices = [...cpState.collectedKeyIndices];
+    this.storyLegPickups = [];
+    this.state = 'riding';
+
+    return {
+      ok: true,
+      levelSpec: spec,
+      storySeed: this.account.story.storySeed,
+      resumeDistanceMeters,
+      collectedKeyIndices: [...cpState.collectedKeyIndices],
+    };
+  }
+
+  public reconcileServerStoryProgress(
+    server: StoryProgressState,
+    hasServerProgress: boolean,
+  ): { reconciled: boolean; disagreed: boolean } {
+    if (!hasServerProgress) {
+      return { reconciled: false, disagreed: false };
+    }
+    const local = this.account.story;
+    const sameNumberList = (a: readonly number[], b: readonly number[]): boolean =>
+      a.length === b.length && a.every((v, idx) => v === b[idx]);
+
+    const disagreed =
+      local.storySeed !== server.storySeed ||
+      local.highestUnlockedLevel !== server.highestUnlockedLevel ||
+      local.currentLevel !== server.currentLevel ||
+      !sameNumberList(local.collectedKeyIndices, server.collectedKeyIndices) ||
+      !sameNumberList(local.completedLevels, server.completedLevels) ||
+      local.freeRideUnlocked !== server.freeRideUnlocked;
+
+    const mergedBest: Record<string, number> = { ...local.bestDistancePerLevel };
+    for (const [k, v] of Object.entries(server.bestDistancePerLevel)) {
+      mergedBest[k] = Math.max(mergedBest[k] ?? 0, v);
+    }
+
+    this.account.story = {
+      ...local,
+      storySeed: server.storySeed,
+      highestUnlockedLevel: server.highestUnlockedLevel,
+      currentLevel: server.currentLevel,
+      collectedKeyIndices: [...server.collectedKeyIndices],
+      checkpointDistanceMeters: server.checkpointDistanceMeters,
+      completedLevels: [...server.completedLevels],
+      bestDistancePerLevel: mergedBest,
+      storyRestarts: Math.max(local.storyRestarts, server.storyRestarts),
+      freeRideUnlocked: server.freeRideUnlocked,
+    };
+    this.persist();
+    return { reconciled: true, disagreed };
+  }
+
+  private buildCurrentStoryLegReport(
+    outcome: StoryRunOutcome,
+    finalDistanceOverride?: number,
+  ): StoryRunReport {
+    const level = this.activeStoryLevel;
+    const storySeed = this.account.story.storySeed;
+    const finalDist = Math.max(
+      this.storyLegStartDistanceMeters,
+      finalDistanceOverride ?? Math.round(this.runStats.distanceMeters),
+    );
+    return {
+      runId: this.runStats.runId,
+      level,
+      storySeed,
+      levelSeed: deriveStoryLevelSeed(storySeed, level),
+      startDistanceMeters: this.storyLegStartDistanceMeters,
+      priorKeyIndices: [...this.storyLegPriorKeyIndices],
+      pickups: this.storyLegPickups.map((p) => ({ ...p })),
+      finalDistanceMeters: finalDist,
+      elapsedSec: Number(this.getRunElapsedSec().toFixed(2)),
+      outcome,
+    };
+  }
+
+  public shouldPlayStoryIntro(): boolean {
+    return !this.account.story.introSeen;
+  }
+
+  public markStoryIntroSeen(): void {
+    if (!this.account.story.introSeen) {
+      this.account.story.introSeen = true;
+      this.persist();
+    }
+  }
+
+  public collectStoryKey(
+    keyIndex: number,
+    worldDist: number,
+  ): { isNew: boolean; totalCollected: number; totalRequired: number; checkpointDistanceMeters: number } {
+    const spec = getStoryLevelSpec(this.activeStoryLevel);
+    const current = createStoryCheckpointState(this.activeStoryLevel, this.account.story.collectedKeyIndices);
+    const { next, isNew } = recordKeyCheckpoint(current, keyIndex, worldDist);
+    if (isNew) {
+      this.account.story.currentLevel = this.activeStoryLevel;
+      this.account.story.collectedKeyIndices = [...next.collectedKeyIndices];
+      this.account.story.checkpointDistanceMeters = next.checkpointDistanceMeters;
+      this.storyLegPickups.push({
+        keyIndex,
+        distanceMeters: Math.round(worldDist * 100) / 100,
+        elapsedSec: Number(this.getRunElapsedSec().toFixed(2)),
+      });
+      this.runStats.score += 250;
+      this.runStats.boostCharge = Math.min(100, this.runStats.boostCharge + 35);
+      this.persist();
+    }
+    return {
+      isNew,
+      totalCollected: next.collectedKeyIndices.length,
+      totalRequired: spec.keysRequired,
+      checkpointDistanceMeters: next.checkpointDistanceMeters,
+    };
+  }
+
+  public getStoryCheckpointResumeDistance(): number {
+    const cp = createStoryCheckpointState(this.activeStoryLevel, this.account.story.collectedKeyIndices);
+    return getCheckpointResumeDistance(cp);
+  }
+
+  public finalizeStoryCheckpointCrash(outcome: 'crash' | 'abort' = 'crash'): {
+    resumeDistanceMeters: number;
+    collectedKeyIndices: number[];
+    hitObstacleLabel: string;
+    report: StoryRunReport;
+  } {
+    const report = this.buildCurrentStoryLegReport(outcome);
+    const distRounded = Math.round(this.runStats.distanceMeters);
+    const key = String(this.activeStoryLevel);
+    const prevBest = this.account.story.bestDistancePerLevel[key] ?? 0;
+    if (distRounded > prevBest) {
+      this.account.story.bestDistancePerLevel[key] = distRounded;
+    }
+
+    // Coins & diamonds collected on this leg are kept safely without throwing away Story Keys!
+    this.account.totalGold += this.runStats.gold;
+    this.account.totalDiamonds += this.runStats.diamonds;
+    this.account.lifetimeGold += this.runStats.gold;
+    this.account.lifetimeDiamonds += this.runStats.diamonds;
+    this.account.lifetimeShards += this.runStats.shards;
+    this.account.lifetimeTreasures += this.runStats.treasures;
+    this.coins = this.account.totalGold;
+
+    const cpState = createStoryCheckpointState(this.activeStoryLevel, this.account.story.collectedKeyIndices);
+    const resumeDistanceMeters = getCheckpointResumeDistance(cpState);
+    this.account.story.checkpointDistanceMeters = resumeDistanceMeters;
+    this.persist();
+
+    const hitObstacleLabel = this.runStats.hitObstacleLabel;
+    this.resetRunStats();
+    this.runStats.distanceMeters = resumeDistanceMeters;
+    this.runStartedAtMs = Date.now();
+    this.storyLegStartDistanceMeters = resumeDistanceMeters;
+    this.storyLegPriorKeyIndices = [...cpState.collectedKeyIndices];
+    this.storyLegPickups = [];
+    this.state = 'riding';
+
+    return {
+      resumeDistanceMeters,
+      collectedKeyIndices: [...cpState.collectedKeyIndices],
+      hitObstacleLabel,
+      report,
+    };
+  }
+
+  public completeStoryLevelRun(): StoryLevelCompletionSummary {
+    const spec = getStoryLevelSpec(this.activeStoryLevel);
+    const elapsedSec = Math.max(1, Math.round(this.getRunElapsedSec()));
+    const keysCollected = this.account.story.collectedKeyIndices.length;
+
+    const distPreSettle = Math.max(spec.gateDistanceMeters, Math.round(this.runStats.distanceMeters));
+    const report = this.buildCurrentStoryLegReport('gate', distPreSettle);
+
+    const summary = this.settleCurrentRun('manual');
+    const distFinal = Math.max(spec.gateDistanceMeters, summary.distanceMeters);
+    const lvlKey = String(spec.level);
+    const prevBest = this.account.story.bestDistancePerLevel[lvlKey] ?? 0;
+    const bestDistanceForLevel = Math.max(prevBest, distFinal);
+    this.account.story.bestDistancePerLevel[lvlKey] = bestDistanceForLevel;
+
+    if (!this.account.story.completedLevels.includes(spec.level)) {
+      this.account.story.completedLevels = [...this.account.story.completedLevels, spec.level].sort((a, b) => a - b);
+    }
+
+    const nextLevel = spec.level + 1 < STORY_LEVELS.length ? spec.level + 1 : null;
+    if (nextLevel !== null) {
+      this.account.story.highestUnlockedLevel = Math.max(this.account.story.highestUnlockedLevel, nextLevel);
+      this.account.story.currentLevel = nextLevel;
+    } else {
+      this.account.story.freeRideUnlocked = true;
+    }
+    this.account.story.collectedKeyIndices = [];
+    this.account.story.checkpointDistanceMeters = 0;
+    this.storyLegStartDistanceMeters = 0;
+    this.storyLegPriorKeyIndices = [];
+    this.storyLegPickups = [];
+    this.persist();
+    this.state = 'results';
+
+    return {
+      level: spec.level,
+      levelName: spec.name,
+      elapsedSec,
+      keysCollected,
+      keysRequired: spec.keysRequired,
+      goldCollected: summary.goldCollected,
+      diamondsCollected: summary.diamondsCollected,
+      distanceMeters: distFinal,
+      bestDistanceForLevel,
+      nextLevel,
+      freeRideUnlocked: this.account.story.freeRideUnlocked,
+      report,
+    };
   }
 
   public getRunElapsedSec(): number {
@@ -351,7 +656,13 @@ export class ExpeditionController {
   }
 
   public enterMode(mode: 'home' | 'build' | 'farm'): boolean {
-    if (this.state === 'riding' || this.state === 'paused' || this.state === 'crashing' || this.state === 'results') {
+    if (
+      this.state === 'riding' ||
+      this.state === 'paused' ||
+      this.state === 'crashing' ||
+      this.state === 'results' ||
+      this.state === 'cutscene'
+    ) {
       return false;
     }
     this.state = mode;
@@ -755,6 +1066,27 @@ export class ExpeditionController {
     this.account.farmUpgrades.fertilizerLevel = lvl + 1;
     this.persist();
     return { ok: true };
+  }
+
+  public updateSettings(patch: Partial<PlayerSettingsSave>): PlayerSettingsSave {
+    this.account.settings = {
+      ...this.account.settings,
+      ...patch,
+    };
+    this.persist();
+    return this.account.settings;
+  }
+
+  public recordHazardClear(action: HazardAction): number {
+    const next = Math.min(999, (this.account.tutorialClears[action] ?? 0) + 1);
+    this.account.tutorialClears[action] = next;
+    this.persist();
+    return next;
+  }
+
+  public resetTutorialClears(): void {
+    this.account.tutorialClears = { JUMP: 0, DUCK: 0, STEER: 0 };
+    this.persist();
   }
 
   public getBuildingCatalogCount(): number {

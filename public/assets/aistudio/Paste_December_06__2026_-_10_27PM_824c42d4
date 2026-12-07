@@ -1,0 +1,340 @@
+Your role. You are the lead engineer on MINE-COASTER: Redstone Rails, a Reddit Devvit Web daily game in the repo Rohith-46-s/reddit-gave-of-the-day. The game already has a 3D Three.js endless train ride, daily seeded tracks, water flumes, a village and farm, a Redis leaderboard and cloud save. Your job in this session is to add a story mode: a companion rescue told through keys earned while riding, plus a farm hunger system. You must also fix two feel problems in the existing ride: hurdles are hard to read, and the speed is too high.
+Read first, then act. Before changing any file, read CODEX_HANDOFF.md, PLAN.md, LOOK_BIBLE.md, ASSETS.md, devvit.json, package.json, src/client/game3d/core.ts, endlessTrack.ts, ui.ts, village.ts, economy.ts, storage.ts, src/shared/daily.ts, src/shared/api.ts and src/server/routes/api.ts. Run git status and git log -5 and tell me the starting state in two lines. Run npm install, npm run build and npm test once so you know the baseline, and report the result.
+Hard rules
+1.  Do not run git push, git reset --hard, git clean, git checkout -- ., force operations, deploy, publish, devvit upload, devvit publish or any command that deletes existing project files. I will push and deploy myself. You may create local commits on a feature branch named story-mode, one per milestone, if the working tree is clean first. If it is not clean, stop and tell me.
+2.  No paid services and no external backends. Everything runs in the Devvit client, the Devvit server and Redis.
+3.  No external requests from the client. Devvit blocks them. Fonts, audio, models and textures must be bundled in the repo.
+4.  Original assets only. Do not use Minecraft, Reddit Snoo, Nintendo, Disney or any other copyrighted character, model, sound or texture. Draw characters in code (Three.js primitives, procedural geometry) or use files with a clear licence recorded in ASSETS.md (source URL, author, licence, date).
+5.  No new dependency unless the build needs it. If you add one, justify it in one line in the report and pin the exact version.
+6.  Do not claim a feature works unless you ran it. Say plainly what you tested, how, and what you could not test. No live Reddit or real-device test is available to you, so do not say you did one.
+7.  No fake features. A button must do something. A number on the screen must come from real state.
+8.  Work in small, reversible steps. Finish and verify one milestone before starting the next. Stop at the end of each milestone and report in the format given in Part 7.
+Must not change
+The ride is good and the owner wants to keep it. Do not alter any of the following, except where a later part names the exact change:
+• The train and cart model, camera, lane movement, track geometry, segment types, obstacle placement logic and obstacle models.
+• The daily seed rule (UTC date key), the daily track for a given date, and the medal thresholds (Bronze 250 m, Silver 550 m, Gold 950 m).
+• The daily leaderboard, streak logic, run dedupe by runId, and the server-side score and medal recomputation.
+• The flume levels, the homestead and farm (except Part 6 additions), cloud save and the result card buttons.
+• The existing save data. Any new field must have a default so old saves load, and SaveAccountData.version must be bumped with a migration.
+Prove it. Before you touch the ride, write a test that records a fingerprint of the generated track and obstacles for three fixed seeds (distance, segment kind, obstacle kind and lane for the first 3,000 m). The fingerprint must still match at the end of the session. If it does not match, you changed the ride and must fix that.
+Part 2: Hurdle clarity and speed
+This is the first milestone. It changes how the ride is communicated and paced, not how it is built. Do it before any story work, because every later level depends on a ride the player can read.
+2.1 One visual language for every hazard
+Today the player has to guess from the model whether to jump, duck or steer. Give every obstacle kind in endlessTrack.ts exactly one required action, and make that action obvious from a distance. Build a single table (for example src/client/game3d/hazardLanguage.ts) that maps each of the 11 obstacle kinds to one of three actions:
+Action
+Colour
+Shape cue
+Meaning
+JUMP
+Warm yellow
+Upward chevron on a marker above the hurdle, yellow stripe on the object
+Go over it. It is low and on the ground.
+DUCK
+Cyan
+Downward chevron, cyan stripe on the bar
+Go under it. It is high and the gap is below.
+STEER
+Orange-red
+Sideways arrow on the floor in front of it
+Change lane. It blocks the full height of one lane.
+Rules for the table:
+• Colours must also differ by shape, so colour-blind players can tell them apart. Add a Colour-blind assist toggle in settings that adds text labels (JUMP, DUCK, STEER) on the markers.
+• If an obstacle can be solved two ways (for example a low beam you could jump or duck), pick the one the track is designed for and make the other one fail clearly. Do not leave ambiguous hazards in the game. List in your report any obstacle kind where you had to choose.
+• Do not change which obstacles appear where. Only add the cue layer.
+2.2 Telegraph before the hazard
+• Show a ground marker on the track about 2.5 seconds before each hazard at the current speed (distance = speed x 2.5, not a fixed number of metres, so it works at every speed).
+• Show a HUD prompt in the centre-top that names the next required action while that hazard is the nearest one: big icon plus the word (JUMP, DUCK, STEER LEFT, STEER RIGHT). Show only one prompt at a time. Hide it when the hazard has passed.
+• Add a short audio tick that differs per action (three distinct pitches), with a Sound on/off setting that already exists or is added.
+• Add a success flash (a small ring plus a soft sound) when a hazard is cleared, and a clear fail reason on crash: "You hit a low hurdle. Press JUMP." This replaces silent crashes.
+• Replace the one-time tutorial text with a short training stretch: Level 1 begins with one hazard of each kind, spaced at least 60 m apart, each with its prompt. Prompts fade in only for the first 3 clears of each action, then stay as ground markers only. Respect the player's skill: do not nag.
+• Make the ride buttons larger on phones (at least 56 px) and label them with the same icons and colours as the hazards.
+2.3 Speed
+The present profile is 18 m/s at the start, +0.0022 m/s per metre to a cap of 29, and boost adds 10, so about 43 m/s at the top. That is too fast to read hazards. Create one place for speed settings (src/shared/speedProfile.ts) with these profiles:
+Profile
+Start
+Cap
+Ramp per metre
+Boost bonus
+Used by
+Story
+10 m/s
+13 m/s at Level 1, +1 m/s per level, max 18
+0.0008
++4
+Story mode
+Daily Chill
+12 m/s
+18 m/s
+0.0012
++5
+Daily, optional
+Daily Normal
+14 m/s
+22 m/s
+0.0016
++6
+Daily, default
+Daily Fast
+18 m/s
+29 m/s
+0.0022
++10
+Daily, today's behaviour
+• Use the existing THREE.MathUtils.damp smoothing so changes in speed do not jerk.
+• Daily records must stay fair. The daily seed and track do not change. A run records its speed profile, and the server keeps a separate leaderboard per profile. Do not mix Chill and Fast on one board. Update src/shared/daily.ts so validateAndScoreDailyRun uses the speed bound that matches the submitted profile (cap + boost + 10% tolerance), and reject unknown profile values.
+• Keep the existing medal distances. Slower speed means a run takes longer in time, not in metres, so the thresholds stay valid.
+• Cart upgrades keep working. If an upgrade adds speed, scale it by the profile so Story mode never exceeds its cap by more than the boost bonus.
+• Add a settings control for the Daily profile, default Normal, and show the profile name on the result card.
+2.4 Tests for this milestone
+• The ride fingerprint test from Part 1 still passes.
+• Every obstacle kind has exactly one action in the table (test fails if a new kind is added without one).
+• Speed profile test: speed at 0, 500, 2,500 and 10,000 m is within the profile cap plus boost for all four profiles.
+• validateAndScoreDailyRun accepts a legal run for each profile, rejects a Chill run that claims Fast speeds, and rejects an unknown profile.
+• Put the telegraph timing in a pure function (hazard distance, speed, lead seconds) and test it at 10 m/s and 29 m/s.
+Gate. Stop after this milestone and report. Include a short description of how the prompt looks for each action, and say honestly that you could not judge feel on a real phone.
+Part 3: Story, characters and the intro
+3.1 The story in one paragraph
+The boy miner and his fox friend Fern were exploring the old Redstone Rails together. A warden of the mine, the Rail Baron, catches Fern and locks her in a cell at the end of the line. The cell needs five keys (Level 1). Each key is lying on the track, far apart. The boy must ride the rails, collect a key every 500 m, and reach the prison gate. Rescuing Fern ends Level 1 and opens a deeper mine with a stronger lock. The story is simple, warm and readable in under a minute. No violence beyond a cartoon cage and a bad-tempered baron.
+3.2 Characters (all original)
+Character
+Design
+Role
+The boy miner
+Keep the existing player model.
+Player.
+Fern
+A red fox cub with big round goggles on her forehead, a teal scarf and a bushy tail with a white tip. Build from rounded primitives (sphere head, cone ears, capsule body, tapered tail).
+Companion who gets locked up, and who cheers from the cell as the keys are collected.
+The Rail Baron
+A grumpy grey badger in a tall hat with a lantern. Same primitive style.
+Antagonist. Appears in the intro and in the cell scene, not in the ride.
+Style: match LOOK_BIBLE.md so the new characters belong to the same world. Animals must have idle, walk or run, happy, scared and sad poses, built from simple joint rotations or morph steps, not from imported models. Record in ASSETS.md that these are original and procedurally made.
+3.3 Intro cutscene
+Show it the first time a player starts Story mode (and again from a Replay intro button in Story settings). It must be skippable at any time with a visible Skip button and the Escape or Space key, and it must work with touch.
+Five beats, about 20 to 25 seconds total:
+1.  Together. A warm, bright mine entrance. The boy and Fern stand side by side, Fern waves and bounces. A caption: "Every miner needs a friend."
+2.  Adventure. They hop onto the train together and move a short distance. Fern laughs.
+3.  Trap. A gate drops between them. The Rail Baron appears and lifts Fern into a cage cart. A caption: "The Rail Baron has taken Fern!"
+4.  Prison. Camera pulls back to show the prison at the end of a long rail, with a lock that has five empty key slots glowing. A caption: "Five keys. One at every 500 metres."
+5.  Go. The camera drops behind the boy's cart and hands control to the player. A caption: "Ride to save her."
+Technical requirements:
+• Build it with the existing Three.js scene and a small cutscene runner (src/client/game3d/story/cutscene.ts): a list of timed steps with camera position, character pose, caption text and optional sound. No video files.
+• Captions are text, big enough to read on a phone, and keep the narration language very simple.
+• Never auto-play audio before a tap. Respect the Sound setting.
+• The cutscene must not delay a returning player. After the first time, show a small "Story" button and a Skip.
+• Frame rate matters more than detail. Cap particle counts and test the cutscene on the lowest quality preset.
+3.4 Ongoing story beats
+Keep text short. Use a Fern speech bubble in the HUD, one line at a time, for about three seconds:
+• On each key pickup: a cheer ("One key! Keep going!").
+• Between runs (menu): a line that reflects the current state ("Fern is hungry. Visit the farm!" or "Three keys. Two to go.").
+• At the prison gate: a short cell scene (Part 4.5).
+Store every line in one storyText.ts so the owner can edit the script without touching code.
+Part 4: Levels built around keys
+Story mode is the existing ride cut into levels. Each level is a stretch of the same endless-track generator, with a fixed number of keys and a prison gate at the end. The ride itself does not change.
+4.1 Level table
+Put this in src/shared/story/levels.ts as plain data, so the client and server read the same numbers.
+Level
+Name
+Keys
+Distance to gate
+Biome / look
+Speed cap
+New hazard focus
+0
+Mine Camp (tutorial, no keys)
+0
+300 m
+Starting canyon
+10 m/s
+Training stretch from Part 2.2
+1
+The Rusty Line
+5
+2,500 m + gate
+Canyon
+13 m/s
+JUMP, DUCK and STEER, slowly mixed
+2
+Crystal Cavern
+6
+3,000 m + gate
+Cave
+14 m/s
+Gaps and moving obstacles
+3
+Lava Works
+7
+3,500 m + gate
+Lava
+15 m/s
+Fast pairs: jump then duck
+4
+Frozen Tunnels
+8
+4,000 m + gate
+Ice
+16 m/s
+Narrow lanes
+5
+The Baron's Fortress
+9
+4,500 m + gate
+Fortress
+17 m/s
+All hazards, longest level
+• Level 0 is where a new player learns the controls. Level 1 starts straight after it. The "restart from Level 0" rule in Part 5 means a new run always begins here.
+• Key count is always the level number plus 4 (Level 1 = 5 keys). Key spacing is always 500 m, so Level 1 keys sit at 500, 1,000, 1,500, 2,000 and 2,500 m. The gate is placed after the last key, 100 m later.
+• Reuse the existing biome and terrain-changing code from the realism work for the look of each level. If a biome is not built yet, use the closest existing one and say so in the report. Do not stall on art.
+• Difficulty comes from hazard mix and density, not from speed. Use the existing difficulty progression in endlessTrack.ts as a starting point, but start it lower in Level 1.
+4.2 Deterministic story tracks
+Each level's track is generated from a seed made from storySeed + levelNumber, where storySeed is saved once per story run (a new run gets a new seed). The same seed must give the same level on every device. Reuse the seeded random function from src/shared/daily.ts. Do not use Math.random() or Date.now() in track generation.
+4.3 Keys on the track
+• A key is a glowing gold key with a slow spin and a soft glow ring. Make it larger than a coin, and visible from a distance so it can be anticipated.
+• Place each key in a lane the player can reach safely: not inside an obstacle, not directly after a hazard that forces a lane change in the opposite direction within 20 m. Write a function that checks this and test it.
+• A key at 500 m may require a jump or a lane change, but never both at once and never an instant death. The reward must feel earned and fair.
+• Keys can be collected only once per run. They are not lost on a crash (see 4.4).
+• Do not mix keys with coin arcs so they overlap. Keep the key's space clear.
+• Show a key HUD: a row of key slots at the top, filled as collected, with the distance to the next key ("Next key: 180 m"). On collection, play a bright sound, a short glow burst, and a Fern cheer.
+4.4 Crashes, checkpoints and progress
+A crash must not throw away a player's keys, because a long level with no checkpoint would be cruel.
+• Every collected key is a checkpoint. After a crash, the player restarts at the position of the last collected key (or the level start if none), with the same keys, at the starting speed for that point. Show a short 3-2-1 countdown before control returns.
+• Coins and score collected between checkpoints are kept or lost per the existing rules. Do not invent new economy rules. If unsure, keep them.
+• A crash costs time, not progress. Add a small gold penalty if the economy already has a revive or retry cost, otherwise none.
+• Dying from starvation (Part 5) is different and is the only thing that resets the story.
+• The level is complete when the player reaches the gate with all keys. Failing to collect a key means the gate stays shut: show "Need 1 more key" and offer to retry from the last checkpoint.
+4.5 Prison gate scene
+When the player reaches the gate with all keys, play a short scene (about 8 seconds, skippable): the keys fly into the five locks one after another, the cage opens, Fern jumps out and hugs the boy, the Baron grumbles away. Caption: "Fern is free!" Then show a level result card: time, keys, coins, and best distance per level.
+For Levels 2 to 5, Fern is free for a moment and then locked in the next, deeper cell by the Baron's guard, with one line of text. Keep this to a single caption and an animation reuse so the work stays small. Level 5 ends the story with a final celebration scene and credits, then unlocks Free Ride, which is the existing endless train ride that always stays available.
+4.6 Server validation of keys
+Key claims must be checked by the server, in the same style as the existing daily validation. Add to src/shared/story/validate.ts and src/server/routes/story.ts:
+• The client sends a story run report for each level attempt: runId, level, seed, list of key pickups as (key index, distance, time), final distance, elapsed time.
+• The server recomputes where keys must be from the level and seed, and accepts only pickups at the right index and distance (within tolerance), in order, with an elapsed time that is plausible for the speed profile (distance divided by the Story cap, plus tolerance). Reject impossible reports with a clear error.
+• Use runId dedupe with a Redis lock, as the daily submit does.
+• Store story progress in Redis under a key per user: highest level reached, keys in the current level, story seed, and the last checkpoint. Keep each Redis value small and use only structures Devvit supports (strings, hashes, sorted sets, counters). Do not use lists or sets.
+• The server is the source of truth for progress. The client keeps a local copy for speed and for offline play, and reconciles on load. If they disagree, the server wins for keys and level, and a toast says "Progress restored from your account."
+4.7 Tests for this milestone
+• Fingerprint test still passes for Daily and Free Ride.
+• For levels 1 to 5, keys are at exactly 500 m spacing, count equals level number plus 4, and every key lane is reachable (no hazard overlap, no impossible combo).
+• The same storySeed and level always produce identical tracks.
+• Checkpoint test: crash after key 3, resume at key 3 with 3 keys.
+• Validator test: accepts a legal report, rejects a skipped key, a key out of order, a distance that is off, a time that is too fast, and a duplicate runId.
+Gate. Stop after this milestone and report.
+Part 5: Farm, daily hunger and the restart from Level 0
+The owner's rule: the boy must eat on a daily basis, the food comes from his farm, and if he fails to eat he dies and the whole story restarts from Level 0. Build exactly that, with the safeguards below so it reads as a challenge and not as a bug.
+5.1 Hunger rules
+Use a fed-until clock, not a midnight deadline, so a player in any time zone gets the same fair window.
+• The boy has a fedUntil timestamp. A new story run starts with 24 hours of food.
+• Eating a meal adds hours to fedUntil. Each crop gives a meal value (for example turnip 8 h, carrot 10 h, pumpkin 14 h; take the crop list from economy.ts and scale by growth time). The bank is capped at 48 hours so a player cannot stock a week of food in one visit.
+• State shown to the player: Fed (more than 6 h left), Hungry (6 h to 0), Starving (past zero, within a 6-hour grace window) and Dead (grace over).
+• When the state reaches Starving, show a loud red countdown on the menu and the ride screen. Eating at any time during the grace window cures it fully.
+• One mercy meal per story run: the first time the grace window would end in death, the game gives the boy a single emergency ration (Fern shares her snack) and tells the player. Put the number in one constant, MERCY_MEALS_PER_RUN = 1, so the owner can set it to 0 for hard mode.
+• Never allow starvation from poverty. Turnips are always free to plant (cost 0) and always available. A player with no coins must still be able to feed the boy.
+• An auto-eat setting, on by default, makes the boy eat from the pantry when he becomes Hungry. The player can switch it off. This keeps the farm meaningful without forcing a daily tap.
+5.2 Server-authoritative time
+The farm today grows crops from the device clock, which the player can change. That is acceptable for a harmless farm and unacceptable when the farm decides life and death. For Story mode only:
+• Store the story farm and hunger state in Redis, per user: 16 plot records (crop, plantedAt, watered), the pantry (counts per crop), fedUntil, mercy meals used, restart count and the story run id. Use hashes and strings only.
+• The server uses its own clock for every check. Add src/shared/story/farmRules.ts with pure functions that take now as a parameter, for example cropProgress(plot, now), canHarvest(plot, now), hungerState(fedUntil, mercyLeft, now) and applyMeal(fedUntil, crop, now). The client calls the same functions with the server's time (the state response includes serverNow, and the client keeps an offset) so the screen matches the server.
+• Endpoints in src/server/routes/story.ts: GET /api/story/state, POST /api/story/plant, POST /api/story/water, POST /api/story/harvest, POST /api/story/eat, POST /api/story/restart. Each validates its input, uses the Reddit user identity from the server context, and never trusts a client timestamp.
+• Evaluate hunger lazily: whenever the server loads a user's state, it checks the clock and, if the grace window has ended with no mercy meal left, marks the run dead and records the death. No scheduler is required. If you find that scheduling helps, ask me first.
+• The existing free-play homestead and cloud save for Free Ride and Daily stay as they are. Story farm state is separate and must not be overwritten by /api/account/sync.
+5.3 What the restart resets, and what it keeps
+The restart must be clear and honest. Spell this table out on the death screen and in the rules panel.
+Resets to Level 0
+Always kept
+Story level and keys, story seed
+Daily leaderboard entries, daily streak and daily medals
+Story farm, pantry and hunger state
+Free Ride access and best distance records
+Story village buildings and gold
+Lifetime statistics, total deaths and restart count
+Story cart upgrades
+Cosmetics and settings
+A fresh story run gets a new storySeed so the levels are not memorised. Increment the restart counter and show it as a gentle badge, for example "Survived 3 restarts". Do not wipe any Free Ride or Daily data, ever.
+5.4 Screens and wording
+• Rules panel the first time Story mode opens, before the intro: "House rule: the boy must eat at least once a day. Grow food on the farm. If he starves, the story starts again from Level 0." The player taps I understand to continue. It can be reopened from settings.
+• Hunger HUD: a food-bowl icon and a bar with text such as "Fed for 14 h". Colour and text change at Hungry and Starving so colour alone is not the only cue.
+• Warnings: a banner at 6 h and again at 2 h left, and a Fern speech bubble, with the exact message "Fern is worried. Eat soon." Do not spam: one banner per threshold.
+• Farm screen shows what is ready, what to plant, the pantry and a single button Feed the boy.
+• Death screen: a gentle, cartoon scene (no gore). Text: "The boy ran out of food." Show the table from 5.3, the restart count, and a button Start again at Level 0. The restart only happens on that tap or on the next story open, so the player always sees why.
+• Offline return: if the player was away and the boy died while away, show the death screen first, with how long ago it happened.
+5.5 Anti-cheat and fairness checks
+• Changing the device clock must not change growth, hunger, or the death time. Test this directly by passing a skewed client time and confirming the server result is unchanged.
+• A harvest before the crop is ready must be rejected. A second harvest of the same plot must be rejected. Eating with an empty pantry must be rejected.
+• Concurrent requests (double-tap) must not duplicate food. Use a Redis lock or an atomic counter per user.
+• Hunger does not progress faster or slower in any mode. It is real time, and it is the same for everyone.
+5.6 Tests for this milestone
+• hungerState boundaries: exactly at zero, just inside and just outside the grace window, with and without a mercy meal.
+• applyMeal respects the 48-hour cap and never loses hours.
+• Restart keeps exactly the "kept" fields from 5.3 and clears every "resets" field. Compare to a typed list so a new field cannot be added without choosing a side.
+• The clock-skew, early-harvest, double-harvest, empty-pantry and double-tap tests from 5.5.
+• Free-planting a turnip works with 0 coins.
+Gate. Stop after this milestone and report. Say plainly that real 24-hour behaviour was tested only with a simulated clock.
+Part 6: Milestones, order of work and tests
+Do the work in this order. Each milestone ends at a gate: stop, run the checks, report in the Part 7 format, and wait for me before starting the next. Do not combine milestones.
+#
+Milestone
+Part
+Done when
+M0
+Baseline and ride fingerprint
+1
+Build and tests run, starting state reported, fingerprint test written and passing on untouched code.
+M1
+Hurdle clarity and speed profiles
+2
+Every obstacle kind has one action and cue, telegraph and HUD prompt work, four speed profiles exist, daily validation accepts the matching profile.
+M2
+Story data, levels and keys
+4.1 to 4.4
+Level table, seeded story tracks, key placement and checkpoints work locally in a playable Level 0 and Level 1.
+M3
+Characters and cutscenes
+3 and 4.5
+Fern and the Baron exist, the intro plays and can be skipped, and the Level 1 gate scene works.
+M4
+Server story progress and key validation
+4.6
+Story endpoints, validator and Redis progress work, with the tests from 4.7.
+M5
+Farm, hunger and restart
+5
+Server-side farm, hunger states, warnings, mercy meal, death screen and Level 0 restart work, with the tests from 5.6.
+M6
+Levels 2 to 5, polish and final audit
+4.1 and 7
+All levels playable by the reference route, Free Ride and Daily untouched, final report written.
+Rules for every milestone
+• Commit to the story-mode branch at the end of each milestone with a clear message. Do not push.
+• Run npm run build and npm test before every report. A milestone with a failing build or test is not finished.
+• The ride fingerprint test must pass at every gate.
+• If something in this prompt conflicts with the repo (a file that does not exist, a function with a different name), adapt to the repo, make the smallest change, and say what you did. Do not invent an API that is not there.
+• If a task is too large for the session, finish the part that is solid and list what is left. A smaller working slice is better than a bigger broken one.
+Test plan
+• Unit tests for every pure function named in this prompt (hazard table, speed profiles, telegraph timing, key placement, checkpoint, hunger, meal cap, restart field lists). The repo's present test script runs one file with node --test. Either add the new test files to that script, or add Vitest with a pinned version and one line explaining why. Pick whichever is smaller and say which.
+• Server tests for each story endpoint: valid request, invalid input, wrong user, duplicate request, and clock skew. Use an in-memory fake for Redis in tests if the repo has none, and say it is a fake.
+• Reference-route test. Write a small bot that drives a level using the hazard table (jump on JUMP, duck on DUCK, steer on STEER) and collects all keys. It must finish Levels 1 to 5 on three seeds without a crash. This proves every level can be completed and every key is reachable. If the bot cannot finish a level, fix the level, not the bot.
+• Browser check. If Playwright or a headless browser is available, take screenshots of: the intro cutscene beats, the hazard prompts for each action, the key HUD, the farm screen, the hunger HUD in each state and the death screen, at a phone size (390 x 844) and a desktop size. If a browser is not available, say so and do not claim a visual check.
+• Performance. Report the frame time on the ride at the lowest and highest quality preset if you can measure it. If you cannot, say so.
+Things to refuse to do
+• Do not add rewarded ads, purchases, accounts or anything that needs a service outside Reddit.
+• Do not make the game harder by speed. Level difficulty comes from hazards, not from velocity.
+• Do not hide the starvation rule. It must be visible before the story begins.
+• Do not delete or rewrite the existing tutorial, flumes, village or daily code to "clean up". Add beside them.
+Part 7: Report format and quality bar
+At every gate, and at the end, report in this exact shape. Keep it short and factual, and write for a person who has not watched the work.
+1.  Milestone and branch. Which milestone, the branch, the last commit hash.
+2.  Built. A bullet per feature, naming the files it lives in.
+3.  Tested. For each feature, what was run and the result: test names with pass counts, the exact commands, and any screenshots taken (with their paths). Quote real numbers from the run.
+4.  Not tested. What you could not check and why (no live Reddit, no real phone, simulated clock, no browser). Never leave this out.
+5.  Changed behaviour. Anything outside the new features that changed, including the fingerprint test result. If nothing changed, say "None" and show the fingerprint result.
+6.  Decisions and deviations. Every place you adapted to the repo, chose between ambiguous options, or skipped something, with a one-line reason.
+7.  Risks. Anything that could hurt the player or break on Reddit: data loss, unfair deaths, slow frames, Redis size or request limits.
+8.  Next step. The next milestone and what you need from me, if anything.
+Quality bar
+• Readable at a glance. A first-time player on a phone should know what to do from the screen alone: which action, how far to the next key, whether the boy is hungry.
+• Fair. No death should feel random. A crash costs time, not keys. Starvation is announced hours ahead, can be avoided with free food, and is explained on the death screen.
+• Calm speed. Level 1 should feel like a pleasant ride. If a hazard cannot be read in 2.5 seconds at the level's cap speed, lower the density, not the warning time.
+• Original and consistent. Fern, the Baron and the keys must look like they belong in the same world as the train and the terrain.
+• Honest. The report must not say "complete" for a milestone with open items. Say "complete" only when its checklist, build and tests pass.
+First action
+Begin Milestone 0 now. Run the baseline commands, write the ride fingerprint test, report the starting state, and then continue straight into Milestone 1 without waiting. Stop at the Milestone 1 gate.

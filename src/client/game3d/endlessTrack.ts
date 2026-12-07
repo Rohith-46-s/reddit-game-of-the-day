@@ -1,9 +1,32 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { createSeededRng, getDailyChallengeSpec, hashSeedString } from '../../shared/daily';
+import {
+  type StoryLevelSpec,
+  deriveStoryLevelSeed,
+  getStoryLevelKeyDistances,
+  getStoryLevelSpec,
+} from '../../shared/story/levels';
+import {
+  type StoryHazardWindow,
+  chooseSafeKeyLaneAndHeight,
+} from '../../shared/story/keys';
 import { RideCollectibleKind } from './expedition';
 import type { AccentLightAnchor } from './environment';
 import { type PbrTextureBank, enhanceWindSwayMaterial } from './textures';
+import {
+  HAZARD_ACTION_STYLES,
+  HazardAction,
+  formatHazardCrashReason,
+  formatHazardPrompt,
+  getHazardSpec,
+  resolveSteerSafeDirection,
+} from './hazardLanguage';
+import {
+  DEFAULT_TELEGRAPH_LEAD_SECONDS,
+  computeTelegraphMarkerDistance,
+  isWithinTelegraphWindow,
+} from '../../shared/telegraph';
 import {
   BALLAST_PRISM_PROFILE,
   BRIDGE_DECK_PROFILE,
@@ -12,14 +35,20 @@ import {
   HurdleKitMap,
   HurdleMaterialKey,
   I_BEAM_RAIL_PROFILE,
+  SharedHazardCueGeos,
+  SharedStoryGeos,
   SharedTrackGeos,
   WATER_FLUME_FOAM_LEFT,
   WATER_FLUME_FOAM_RIGHT,
   WATER_FLUME_PROFILE,
   buildSharedHurdleKits,
   buildSweptProfileGeometry,
+  createHazardCueGeos,
+  createHazardLabelTexture,
   createMilepostLabelTexture,
   createSharedTrackGeos,
+  createStoryGateSignTexture,
+  createStoryGeos,
 } from './trackGeometry';
 
 export type BiomeKind = 'meadow' | 'forest' | 'canyon' | 'tunnel' | 'crystal-cave' | 'bridge' | 'water';
@@ -90,8 +119,11 @@ export interface EndlessObstacle {
   collapsing: boolean;
   triggered: boolean;
   nearMissed: boolean;
+  telegraphed: boolean;
+  cleared: boolean;
   worldPos: THREE.Vector3;
   mesh: THREE.Group;
+  labelMesh?: THREE.Mesh;
 }
 
 export interface TrackChunk {
@@ -137,8 +169,67 @@ export interface EndlessCollectEvent {
 
 export interface EndlessCollisionEvent {
   kind: EndlessObstacleKind;
+  action: HazardAction;
   label: string;
+  failReason: string;
   worldPos: THREE.Vector3;
+}
+
+export interface EndlessTelegraphHudState {
+  obstacleId: number;
+  action: HazardAction;
+  icon: string;
+  word: string;
+  color: string;
+}
+
+export interface EndlessHazardClearEvent {
+  action: HazardAction;
+  kind: EndlessObstacleKind;
+  worldPos: THREE.Vector3;
+  colorHex: number;
+  cssColor: string;
+}
+
+export interface StoryKeyCollectEvent {
+  keyIndex: number;
+  worldDist: number;
+  worldPos: THREE.Vector3;
+}
+
+export interface StoryGateReachedEvent {
+  level: number;
+  gateDist: number;
+}
+
+export interface StoryKeyEntity {
+  keyIndex: number;
+  worldDist: number;
+  laneOffset: number;
+  heightOffset: number;
+  collected: boolean;
+  worldPos: THREE.Vector3;
+  group: THREE.Group;
+  keyMesh: THREE.Mesh;
+  haloMesh: THREE.Mesh;
+  beamMesh: THREE.Mesh;
+}
+
+export interface EndlessTelegraphCallbacks {
+  onTelegraph?: (action: HazardAction, kind: EndlessObstacleKind) => void;
+  onTelegraphHud?: (hud: EndlessTelegraphHudState | null) => void;
+  onHazardCleared?: (ev: EndlessHazardClearEvent) => void;
+  onStoryKeyCollected?: (ev: StoryKeyCollectEvent) => void;
+  onStoryGateReached?: (ev: StoryGateReachedEvent) => void;
+}
+
+interface GroundTelegraphSlot {
+  group: THREE.Group;
+  padMesh: THREE.Mesh;
+  upMesh: THREE.Mesh;
+  downMesh: THREE.Mesh;
+  arrowMesh: THREE.Mesh;
+  labelMesh: THREE.Mesh;
 }
 
 export interface EndlessApproachHint {
@@ -207,8 +298,30 @@ export class EndlessTrackManager {
   private readonly sharedGeos: THREE.BufferGeometry[] = [];
   private readonly sharedMats: THREE.Material[] = [];
   private readonly sharedTrack: SharedTrackGeos;
+  private readonly cueGeos: SharedHazardCueGeos;
+  private readonly storyGeos: SharedStoryGeos;
   private readonly hurdleKits: HurdleKitMap;
   private readonly milepostSignCache = new Map<string, { mat: THREE.MeshStandardMaterial; tex: THREE.CanvasTexture }>();
+  private readonly labelTextures: THREE.CanvasTexture[] = [];
+  private readonly labelMats: Record<HazardAction, THREE.MeshBasicMaterial>;
+  private readonly groundTelegraphPool: GroundTelegraphSlot[] = [];
+  private colorBlindAssist = false;
+  private storyConfig: {
+    spec: StoryLevelSpec;
+    collectedKeySet: Set<number>;
+    spawnedKeyIndices: Set<number>;
+    gateSpawned: boolean;
+    gateTriggered: boolean;
+    gateSignTex: THREE.CanvasTexture | null;
+    gateSignMat: THREE.MeshStandardMaterial | null;
+    gateLockOrbs: THREE.Mesh[];
+  } | null = null;
+  private readonly storyKeys: StoryKeyEntity[] = [];
+  private readonly storyKeyMat: THREE.MeshStandardMaterial;
+  private readonly storyKeyHaloMat: THREE.MeshStandardMaterial;
+  private readonly storyKeyBeamMat: THREE.MeshBasicMaterial;
+  private readonly gateLockedOrbMat: THREE.MeshStandardMaterial;
+  private readonly gateUnlockedOrbMat: THREE.MeshStandardMaterial;
 
   private readonly railMat: THREE.MeshStandardMaterial;
   private readonly ballastMat: THREE.MeshStandardMaterial;
@@ -219,6 +332,9 @@ export class EndlessTrackManager {
   private readonly trunkMat: THREE.MeshStandardMaterial;
   private readonly hazardRedMat: THREE.MeshStandardMaterial;
   private readonly hazardAmberMat: THREE.MeshStandardMaterial;
+  private readonly jumpCueMat: THREE.MeshStandardMaterial;
+  private readonly duckCueMat: THREE.MeshStandardMaterial;
+  private readonly steerCueMat: THREE.MeshStandardMaterial;
   private readonly ironMat: THREE.MeshStandardMaterial;
   private readonly crystalCyanMat: THREE.MeshStandardMaterial;
   private readonly crystalEmeraldMat: THREE.MeshStandardMaterial;
@@ -422,6 +538,24 @@ export class EndlessTrackManager {
       emissiveIntensity: 0.48,
       roughness: 0.38,
     });
+    this.jumpCueMat = new THREE.MeshStandardMaterial({
+      color: HAZARD_ACTION_STYLES.JUMP.colorHex,
+      emissive: HAZARD_ACTION_STYLES.JUMP.emissiveHex,
+      emissiveIntensity: 0.78,
+      roughness: 0.24,
+    });
+    this.duckCueMat = new THREE.MeshStandardMaterial({
+      color: HAZARD_ACTION_STYLES.DUCK.colorHex,
+      emissive: HAZARD_ACTION_STYLES.DUCK.emissiveHex,
+      emissiveIntensity: 0.78,
+      roughness: 0.24,
+    });
+    this.steerCueMat = new THREE.MeshStandardMaterial({
+      color: HAZARD_ACTION_STYLES.STEER.colorHex,
+      emissive: HAZARD_ACTION_STYLES.STEER.emissiveHex,
+      emissiveIntensity: 0.78,
+      roughness: 0.24,
+    });
     this.crystalCyanMat = new THREE.MeshPhysicalMaterial({
       color: 0x45d6ee,
       emissive: 0x0e6e88,
@@ -535,6 +669,9 @@ export class EndlessTrackManager {
     this.sharedMats.push(
       this.hazardRedMat,
       this.hazardAmberMat,
+      this.jumpCueMat,
+      this.duckCueMat,
+      this.steerCueMat,
       this.crystalCyanMat,
       this.crystalEmeraldMat,
       this.crystalAmberMat,
@@ -693,9 +830,98 @@ export class EndlessTrackManager {
       });
     }
 
-    // Shared R3 track unit geos + multi-part hurdle kits + pooled ballistic fracture debris
+    // Shared R3 track unit geos + Story geos + multi-part hurdle kits + pooled ballistic fracture debris
     this.sharedTrack = createSharedTrackGeos(this.sharedGeos);
+    this.cueGeos = createHazardCueGeos(this.sharedGeos);
+    this.storyGeos = createStoryGeos(this.sharedGeos);
     this.hurdleKits = buildSharedHurdleKits(this.sharedGeos, this.canopyCardGeo);
+
+    this.storyKeyMat = new THREE.MeshStandardMaterial({
+      color: 0xffdc5e,
+      emissive: 0xffa61a,
+      emissiveIntensity: 1.35,
+      metalness: 0.88,
+      roughness: 0.14,
+    });
+    this.storyKeyHaloMat = new THREE.MeshStandardMaterial({
+      color: 0x6bf7ff,
+      emissive: 0x22d3ee,
+      emissiveIntensity: 1.2,
+      roughness: 0.18,
+    });
+    this.storyKeyBeamMat = new THREE.MeshBasicMaterial({
+      color: 0xfde047,
+      transparent: true,
+      opacity: 0.24,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    this.gateLockedOrbMat = new THREE.MeshStandardMaterial({
+      color: 0xf87171,
+      emissive: 0xdc2626,
+      emissiveIntensity: 1.4,
+      roughness: 0.25,
+    });
+    this.gateUnlockedOrbMat = new THREE.MeshStandardMaterial({
+      color: 0x4ade80,
+      emissive: 0x16a34a,
+      emissiveIntensity: 1.5,
+      roughness: 0.2,
+    });
+    this.sharedMats.push(
+      this.storyKeyMat,
+      this.storyKeyHaloMat,
+      this.storyKeyBeamMat,
+      this.gateLockedOrbMat,
+      this.gateUnlockedOrbMat,
+    );
+
+    const mkLabelMat = (action: HazardAction): THREE.MeshBasicMaterial => {
+      const tex = createHazardLabelTexture(action, HAZARD_ACTION_STYLES[action].cssColor);
+      if (tex) this.labelTextures.push(tex);
+      const m = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        map: tex,
+        side: THREE.DoubleSide,
+      });
+      this.sharedMats.push(m);
+      return m;
+    };
+    this.labelMats = {
+      JUMP: mkLabelMat('JUMP'),
+      DUCK: mkLabelMat('DUCK'),
+      STEER: mkLabelMat('STEER'),
+    };
+
+    // Pool of 6 ground telegraph markers placed 2.5s * speed ahead of hazards
+    for (let i = 0; i < 6; i++) {
+      const g = new THREE.Group();
+      g.visible = false;
+      const padMesh = new THREE.Mesh(this.cueGeos.floorRingGeo, this.jumpCueMat);
+      padMesh.position.set(0, 0.04, 0);
+      const upMesh = new THREE.Mesh(this.cueGeos.upChevronGeo, this.jumpCueMat);
+      upMesh.position.set(0, 0.34, 0);
+      upMesh.visible = false;
+      const downMesh = new THREE.Mesh(this.cueGeos.downChevronGeo, this.duckCueMat);
+      downMesh.position.set(0, 0.34, 0);
+      downMesh.visible = false;
+      const arrowMesh = new THREE.Mesh(this.cueGeos.sideArrowGeo, this.steerCueMat);
+      arrowMesh.position.set(0, 0.09, 0);
+      arrowMesh.visible = false;
+      const labelMesh = new THREE.Mesh(this.cueGeos.labelPlaneGeo, this.labelMats.JUMP);
+      labelMesh.position.set(0, 0.72, 0);
+      labelMesh.visible = this.colorBlindAssist;
+      g.add(padMesh, upMesh, downMesh, arrowMesh, labelMesh);
+      this.group.add(g);
+      this.groundTelegraphPool.push({
+        group: g,
+        padMesh,
+        upMesh,
+        downMesh,
+        arrowMesh,
+        labelMesh,
+      });
+    }
 
     const debrisMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
@@ -727,6 +953,20 @@ export class EndlessTrackManager {
     }
     this.debrisMesh.instanceMatrix.needsUpdate = true;
     if (this.debrisMesh.instanceColor) this.debrisMesh.instanceColor.needsUpdate = true;
+  }
+
+  public setColorBlindAssist(enabled: boolean): void {
+    this.colorBlindAssist = enabled;
+    for (const chunk of this.chunks) {
+      for (const obs of chunk.obstacles) {
+        if (obs.labelMesh) {
+          obs.labelMesh.visible = enabled;
+        }
+      }
+    }
+    for (const slot of this.groundTelegraphPool) {
+      slot.labelMesh.visible = enabled;
+    }
   }
 
   public setParticleBudget(maxParticles: number): void {
@@ -822,6 +1062,12 @@ export class EndlessTrackManager {
       this.disposeChunk(c);
     }
     this.chunks.length = 0;
+    this.storyKeys.length = 0;
+    if (this.storyConfig) {
+      this.storyConfig.gateSignMat?.dispose();
+      this.storyConfig.gateSignTex?.dispose();
+    }
+    this.storyConfig = null;
     this.nextChunkIndex = 0;
     this.cursorPos.set(0, 0.24, -2);
     this.cursorYaw = 0;
@@ -848,6 +1094,9 @@ export class EndlessTrackManager {
       this.debrisMesh.setMatrixAt(i, _mat);
     }
     this.debrisMesh.instanceMatrix.needsUpdate = true;
+    for (const slot of this.groundTelegraphPool) {
+      slot.group.visible = false;
+    }
   }
 
   public getCurrentSeed(): string {
@@ -896,7 +1145,145 @@ export class EndlessTrackManager {
     this.syncCollectibleInstances();
   }
 
+  public startStoryLevel(
+    storySeed: string,
+    level: number,
+    collectedKeyIndices: readonly number[] = [],
+  ): void {
+    this.reset();
+    const spec = getStoryLevelSpec(level);
+    this.storyConfig = {
+      spec,
+      collectedKeySet: new Set(collectedKeyIndices),
+      spawnedKeyIndices: new Set<number>(),
+      gateSpawned: false,
+      gateTriggered: false,
+      gateSignTex: null,
+      gateSignMat: null,
+      gateLockOrbs: [],
+    };
+    this.currentSeed = deriveStoryLevelSeed(storySeed, spec.level);
+    this.rng = createSeededRng(hashSeedString(this.currentSeed));
+    for (let i = 0; i <= VISIBLE_CHUNKS_AHEAD; i++) {
+      this.appendNextChunk();
+    }
+    this.syncCollectibleInstances();
+  }
+
+  public getStoryLevelConfig(): StoryLevelSpec | null {
+    return this.storyConfig ? this.storyConfig.spec : null;
+  }
+
+  public markStoryKeyCollected(keyIndex: number): void {
+    if (!this.storyConfig) return;
+    this.storyConfig.collectedKeySet.add(keyIndex);
+    for (const key of this.storyKeys) {
+      if (key.keyIndex === keyIndex && !key.collected) {
+        key.collected = true;
+        key.group.visible = false;
+      }
+    }
+    this.refreshGateLockOrbs();
+  }
+
+  public getStoryNextTarget(playerDist: number): {
+    nextKeyIndex: number | null;
+    nextKeyDist: number;
+    remainingMeters: number;
+    isGateTarget: boolean;
+  } | null {
+    if (!this.storyConfig) return null;
+    const { spec, collectedKeySet } = this.storyConfig;
+    const keyDistances = getStoryLevelKeyDistances(spec.level);
+    for (let i = 0; i < keyDistances.length; i++) {
+      const kd = keyDistances[i]!;
+      if (!collectedKeySet.has(i) && kd >= playerDist - 2) {
+        return {
+          nextKeyIndex: i,
+          nextKeyDist: kd,
+          remainingMeters: Math.max(0, Math.round(kd - playerDist)),
+          isGateTarget: false,
+        };
+      }
+    }
+    return {
+      nextKeyIndex: null,
+      nextKeyDist: spec.gateDistanceMeters,
+      remainingMeters: Math.max(0, Math.round(spec.gateDistanceMeters - playerDist)),
+      isGateTarget: true,
+    };
+  }
+
+  public resetHazardsAroundCheckpoint(checkpointDist: number): void {
+    const minClear = checkpointDist - 8;
+    const maxClear = checkpointDist + 42;
+    for (const chunk of this.chunks) {
+      for (const obs of chunk.obstacles) {
+        if (obs.worldDist >= minClear && obs.worldDist <= maxClear) {
+          obs.triggered = true;
+          obs.cleared = true;
+          obs.mesh.visible = false;
+        }
+      }
+    }
+  }
+
+  public getStoryKeyPlacements(): Array<{
+    keyIndex: number;
+    worldDist: number;
+    laneOffset: number;
+    heightOffset: number;
+    collected: boolean;
+  }> {
+    return this.storyKeys.map((k) => ({
+      keyIndex: k.keyIndex,
+      worldDist: k.worldDist,
+      laneOffset: k.laneOffset,
+      heightOffset: k.heightOffset,
+      collected: k.collected,
+    }));
+  }
+
+  private pickStorySegmentType(idx: number, spec: StoryLevelSpec): EndlessSegmentType {
+    if (spec.level === 0) return 'straight';
+    if (idx === 0) return 'straight';
+    if (idx === 1) return spec.terrainBiome === 'forest' ? 'forest' : 'straight';
+
+    if (this.waterSequenceRemaining > 0) {
+      this.waterSequenceRemaining -= 1;
+      if (this.waterSequenceRemaining === 0) return 'water-exit';
+      if (this.waterSequenceRemaining === 2) return 'water-flume';
+      return this.rng() < 0.5 ? 'water-tunnel' : 'water-curve';
+    }
+
+    const allowWater = spec.terrainBiome === 'canyon' || spec.terrainBiome === 'meadow' || spec.terrainBiome === 'forest';
+    if (allowWater && this.waterCooldown <= 0 && idx >= 4 && this.rng() < 0.28) {
+      this.waterSequenceRemaining = 3;
+      this.waterCooldown = 6 + Math.floor(this.rng() * 3);
+      return 'water-entry';
+    }
+    this.waterCooldown = Math.max(0, this.waterCooldown - 1);
+
+    if (spec.terrainBiome === 'crystal-cavern') {
+      const cavePool: EndlessSegmentType[] = ['crystal-cave', 'tunnel', 'curve-left', 'curve-right', 'downhill', 'straight'];
+      return cavePool[Math.floor(this.rng() * cavePool.length)]!;
+    }
+    if (spec.terrainBiome === 'foundry') {
+      const foundryPool: EndlessSegmentType[] = ['tunnel', 'bridge', 'uphill', 'downhill', 'curve-left', 'curve-right', 'straight'];
+      return foundryPool[Math.floor(this.rng() * foundryPool.length)]!;
+    }
+    if (spec.terrainBiome === 'frozen') {
+      const icePool: EndlessSegmentType[] = ['tunnel', 'crystal-cave', 'downhill', 'curve-left', 'curve-right', 'straight'];
+      return icePool[Math.floor(this.rng() * icePool.length)]!;
+    }
+    const canyonPool: EndlessSegmentType[] = ['straight', 'uphill', 'downhill', 'bridge', 'curve-left', 'curve-right', 'tunnel'];
+    return canyonPool[Math.floor(this.rng() * canyonPool.length)]!;
+  }
+
   private pickNextSegmentType(idx: number): EndlessSegmentType {
+    if (this.storyConfig) {
+      return this.pickStorySegmentType(idx, this.storyConfig.spec);
+    }
     if (idx === 0) return 'straight';
     if (idx === 1) return 'forest';
     if (idx === 2) return this.rng() < 0.5 ? 'curve-left' : 'curve-right';
@@ -1658,6 +2045,11 @@ export class EndlessTrackManager {
   }
 
   private populateChunkGameplay(chunk: TrackChunk): void {
+    if (this.storyConfig) {
+      this.populateStoryChunkGameplay(chunk);
+      return;
+    }
+
     const idx = chunk.index;
     const difficulty = Math.min(1, chunk.startDist / 2600); // ramps smoothly with distance
 
@@ -1746,6 +2138,322 @@ export class EndlessTrackManager {
       const kind: RideCollectibleKind =
         i === 3 && this.rng() < 0.22 ? 'treasure' : i === 3 && chunk.isWater ? 'diamond' : 'gold';
       this.spawnCollectible(chunk, kind, u, lane, chunk.isWater ? 1.5 : 1.4, 0, false);
+    }
+  }
+
+  private populateStoryChunkGameplay(chunk: TrackChunk): void {
+    const cfg = this.storyConfig;
+    if (!cfg) return;
+    const { spec } = cfg;
+
+    if (chunk.startDist > spec.gateDistanceMeters + 25) {
+      return;
+    }
+
+    // Spawn Prison Gate Arch if this chunk covers gateDistanceMeters
+    if (!cfg.gateSpawned && chunk.startDist <= spec.gateDistanceMeters && spec.gateDistanceMeters < chunk.endDist) {
+      cfg.gateSpawned = true;
+      const gateU = THREE.MathUtils.clamp(
+        (spec.gateDistanceMeters - chunk.startDist) / Math.max(0.01, chunk.length),
+        0.05,
+        0.95,
+      );
+      this.spawnStoryGateArch(chunk, gateU, spec);
+    }
+
+    // Level 0: Mine Camp tutorial — 3 well-spaced hurdles (>= 65 m apart)
+    if (spec.level === 0) {
+      if (chunk.index === 0) {
+        for (let i = 0; i < 5; i++) {
+          this.spawnCollectible(chunk, 'gold', 0.24 + i * 0.14, 0, 1.4, 0, false);
+        }
+        return;
+      }
+
+      const tutorialSteps: Array<{ targetDist: number; kind: EndlessObstacleKind; lane: number }> = [
+        { targetDist: 95, kind: 'low-barrier', lane: 0 },
+        { targetDist: 165, kind: 'overhead-beam', lane: 0 },
+        { targetDist: 235, kind: 'fallen-tree', lane: 0.82 },
+      ];
+
+      let spawnedInChunk = false;
+      for (const step of tutorialSteps) {
+        if (step.targetDist >= chunk.startDist && step.targetDist < chunk.endDist) {
+          const u = THREE.MathUtils.clamp((step.targetDist - chunk.startDist) / Math.max(0.01, chunk.length), 0.16, 0.86);
+          this.spawnObstacle(chunk, step.kind, u, step.lane, 0);
+          spawnedInChunk = true;
+          if (step.kind === 'low-barrier') {
+            this.spawnCollectible(chunk, 'diamond', u, 0, 2.52, 0, false);
+          } else if (step.kind === 'overhead-beam') {
+            this.spawnCollectible(chunk, 'shard', u, 0, 0.95, 0, false);
+          } else {
+            this.spawnCollectible(chunk, 'gold', u, -0.88, 1.42, 0, false);
+          }
+        }
+      }
+
+      if (!spawnedInChunk && chunk.endDist < spec.gateDistanceMeters - 10) {
+        for (let i = 0; i < 4; i++) {
+          this.spawnCollectible(chunk, 'gold', 0.25 + i * 0.16, 0, 1.42, 0, false);
+        }
+      }
+      return;
+    }
+
+    // Levels 1-5: Seeded story track with +-22 m key clearance & gate clearance
+    const keyDistances = getStoryLevelKeyDistances(spec.level);
+    const isNearKeyOrGate = (worldDist: number, keyPad: number, gatePad: number): boolean => {
+      if (worldDist >= spec.gateDistanceMeters - gatePad) return true;
+      for (const kd of keyDistances) {
+        if (Math.abs(worldDist - kd) < keyPad) return true;
+      }
+      return false;
+    };
+
+    if (chunk.index === 0) {
+      for (let i = 0; i < 5; i++) {
+        this.spawnCollectible(chunk, 'gold', 0.25 + i * 0.14, 0, 1.4, 0, false);
+      }
+    } else if (chunk.index === 1) {
+      const steerLane = this.rng() < 0.5 ? -0.82 : 0.82;
+      this.spawnObstacle(chunk, 'fallen-tree', 0.52, steerLane, 0);
+      for (let i = 0; i < 5; i++) {
+        this.spawnCollectible(chunk, i === 2 ? 'diamond' : 'gold', 0.22 + i * 0.14, -steerLane, 1.42, 0, false);
+      }
+    } else {
+      const density = Math.min(0.84, spec.startingDensity + chunk.startDist / 4500);
+      const obstacleSlots = this.rng() < density ? [0.28, 0.68] : [0.42 + (this.rng() - 0.5) * 0.14];
+      const usedCollectibleZones: number[] = [];
+
+      for (const rawU of obstacleSlots) {
+        const u = THREE.MathUtils.clamp(rawU, 0.14, 0.88);
+        const slotDist = chunk.startDist + u * chunk.length;
+        if (isNearKeyOrGate(slotDist, 22, 20)) continue;
+
+        const obsKind = this.pickStoryObstacleKind(chunk, spec);
+        const isFullTrackAction =
+          obsKind === 'low-barrier' ||
+          obsKind === 'broken-rail' ||
+          obsKind === 'overhead-beam' ||
+          obsKind === 'hanging-stalactite' ||
+          obsKind === 'water-gate' ||
+          obsKind === 'moving-cart';
+        const lanePick = isFullTrackAction ? 0 : (this.rng() < 0.5 ? -0.82 : 0.82);
+
+        this.spawnObstacle(chunk, obsKind, u, lanePick, 0);
+        usedCollectibleZones.push(u);
+
+        if (obsKind === 'low-barrier' || obsKind === 'broken-rail') {
+          for (const off of [-0.07, 0, 0.07]) {
+            const cDist = chunk.startDist + (u + off) * chunk.length;
+            if (!isNearKeyOrGate(cDist, 18, 16)) {
+              this.spawnCollectible(chunk, off === 0 ? 'diamond' : 'gold', u + off, 0, off === 0 ? 2.55 : 2.1, 0, false);
+            }
+          }
+        } else if (obsKind === 'overhead-beam' || obsKind === 'hanging-stalactite' || obsKind === 'water-gate') {
+          for (const off of [-0.06, 0, 0.06]) {
+            const cDist = chunk.startDist + (u + off) * chunk.length;
+            if (!isNearKeyOrGate(cDist, 18, 16)) {
+              this.spawnCollectible(chunk, off === 0 ? 'shard' : 'gold', u + off, 0, 0.95, 0, false);
+            }
+          }
+        } else {
+          const safeLane = lanePick > 0 ? -0.92 : lanePick < 0 ? 0.92 : (this.rng() < 0.5 ? -0.92 : 0.92);
+          if (!isNearKeyOrGate(slotDist, 18, 16)) {
+            this.spawnCollectible(chunk, this.rng() < 0.28 ? 'diamond' : 'gold', u, safeLane, 1.42, 0, false);
+          }
+        }
+      }
+
+      const waveStart = obstacleSlots.length === 1 ? 0.68 : 0.08;
+      const wavePhase = this.rng() * Math.PI * 2;
+      for (let i = 0; i < 4; i++) {
+        const u = waveStart + i * 0.055;
+        if (usedCollectibleZones.some((zu) => Math.abs(zu - u) < 0.09)) continue;
+        const cDist = chunk.startDist + u * chunk.length;
+        if (isNearKeyOrGate(cDist, 18, 16)) continue;
+        const lane = Math.sin(wavePhase + i * 0.75) * 0.85;
+        const kind: RideCollectibleKind =
+          i === 3 && this.rng() < 0.22 ? 'treasure' : i === 3 && chunk.isWater ? 'diamond' : 'gold';
+        this.spawnCollectible(chunk, kind, u, lane, chunk.isWater ? 1.5 : 1.4, 0, false);
+      }
+    }
+
+    // Place any Story Keys whose 500 m distance falls inside this chunk
+    for (let keyIdx = 0; keyIdx < keyDistances.length; keyIdx++) {
+      const kDist = keyDistances[keyIdx]!;
+      if (kDist < chunk.startDist || kDist >= chunk.endDist || cfg.spawnedKeyIndices.has(keyIdx)) {
+        continue;
+      }
+      cfg.spawnedKeyIndices.add(keyIdx);
+
+      const nearbyHazards: StoryHazardWindow[] = [];
+      const prevChunk = this.chunks[this.chunks.length - 1];
+      for (const srcChunk of [prevChunk, chunk]) {
+        if (!srcChunk) continue;
+        for (const obs of srcChunk.obstacles) {
+          nearbyHazards.push({
+            worldDist: obs.worldDist,
+            action: getHazardSpec(obs.kind).action,
+            laneOffset: obs.laneOffset,
+            halfWidth: obs.halfWidth,
+            branchSide: obs.branchSide,
+          });
+        }
+      }
+
+      const placement = chooseSafeKeyLaneAndHeight(keyIdx, kDist, this.rng(), nearbyHazards);
+      this.spawnStoryKey(
+        chunk,
+        keyIdx,
+        kDist,
+        placement.laneOffset,
+        placement.heightOffset,
+        cfg.collectedKeySet.has(keyIdx),
+      );
+    }
+  }
+
+  private pickStoryObstacleKind(chunk: TrackChunk, spec: StoryLevelSpec): EndlessObstacleKind {
+    if (chunk.isWater) {
+      const waterPool: EndlessObstacleKind[] = ['water-buoy', 'water-gate', 'water-buoy', 'low-barrier'];
+      return waterPool[Math.floor(this.rng() * waterPool.length)]!;
+    }
+    if (spec.level === 1) {
+      const lv1Pool: EndlessObstacleKind[] = ['low-barrier', 'overhead-beam', 'fallen-tree', 'rock-formation'];
+      return lv1Pool[Math.floor(this.rng() * lv1Pool.length)]!;
+    }
+    if (spec.level === 2) {
+      const lv2Pool: EndlessObstacleKind[] = [
+        'broken-rail',
+        'hanging-stalactite',
+        'moving-cart',
+        'mine-equipment',
+        'low-barrier',
+        'overhead-beam',
+      ];
+      return lv2Pool[Math.floor(this.rng() * lv2Pool.length)]!;
+    }
+    return this.pickObstacleKind(chunk);
+  }
+
+  private spawnStoryKey(
+    chunk: TrackChunk,
+    keyIndex: number,
+    worldDist: number,
+    laneOffset: number,
+    heightOffset: number,
+    alreadyCollected: boolean,
+  ): void {
+    const u = THREE.MathUtils.clamp((worldDist - chunk.startDist) / Math.max(0.01, chunk.length), 0.02, 0.98);
+    chunk.curve.getPointAt(u, _p);
+    chunk.curve.getTangentAt(u, _t).normalize();
+    _r.crossVectors(_t, UP).normalize();
+
+    const worldPos = _p.clone().addScaledVector(_r, laneOffset);
+    worldPos.y += heightOffset;
+
+    const group = new THREE.Group();
+    group.position.copy(worldPos);
+    group.visible = !alreadyCollected;
+
+    const keyMesh = new THREE.Mesh(this.storyGeos.keyBodyGeo, this.storyKeyMat);
+    const haloMesh = new THREE.Mesh(this.storyGeos.keyHaloGeo, this.storyKeyHaloMat);
+    const beamMesh = new THREE.Mesh(this.storyGeos.keyBeamGeo, this.storyKeyBeamMat);
+    beamMesh.position.y = 2.8;
+    group.add(keyMesh, haloMesh, beamMesh);
+    chunk.group.add(group);
+
+    this.storyKeys.push({
+      keyIndex,
+      worldDist,
+      laneOffset,
+      heightOffset,
+      collected: alreadyCollected,
+      worldPos,
+      group,
+      keyMesh,
+      haloMesh,
+      beamMesh,
+    });
+  }
+
+  private spawnStoryGateArch(chunk: TrackChunk, u: number, spec: StoryLevelSpec): void {
+    const cfg = this.storyConfig;
+    if (!cfg) return;
+    chunk.curve.getPointAt(u, _p);
+    chunk.curve.getTangentAt(u, _t).normalize();
+    const yaw = Math.atan2(_t.x, _t.z);
+
+    const gateGroup = new THREE.Group();
+    gateGroup.position.copy(_p);
+    gateGroup.rotation.y = yaw;
+
+    const leftPillar = new THREE.Mesh(this.storyGeos.gatePillarGeo, this.ironMat);
+    leftPillar.position.set(-2.95, 2.9, 0);
+    leftPillar.castShadow = true;
+    const rightPillar = new THREE.Mesh(this.storyGeos.gatePillarGeo, this.ironMat);
+    rightPillar.position.set(2.95, 2.9, 0);
+    rightPillar.castShadow = true;
+
+    const archBeam = new THREE.Mesh(this.storyGeos.gateArchGeo, this.darkWoodMat);
+    archBeam.position.set(0, 5.7, 0);
+    archBeam.castShadow = true;
+
+    const signTex = createStoryGateSignTexture(
+      spec.name,
+      spec.keysRequired === 0 ? 'CAMP EXIT GATE' : `PRISON GATE · ${spec.keysRequired} KEYS`,
+    );
+    const signMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: signTex,
+      emissive: 0xffffff,
+      emissiveMap: signTex,
+      emissiveIntensity: 0.35,
+      roughness: 0.4,
+      side: THREE.DoubleSide,
+    });
+    cfg.gateSignTex = signTex;
+    cfg.gateSignMat = signMat;
+
+    const banner = new THREE.Mesh(this.storyGeos.gateBannerGeo, signMat);
+    banner.position.set(0, 5.7, 0.46);
+    banner.rotation.y = 0;
+    const bannerBack = new THREE.Mesh(this.storyGeos.gateBannerGeo, signMat);
+    bannerBack.position.set(0, 5.7, -0.46);
+    bannerBack.rotation.y = Math.PI;
+    gateGroup.add(leftPillar, rightPillar, archBeam, banner, bannerBack);
+
+    cfg.gateLockOrbs = [];
+    const orbCount = Math.max(1, spec.keysRequired);
+    for (let i = 0; i < orbCount; i++) {
+      const span = orbCount === 1 ? 0 : (i / (orbCount - 1) - 0.5) * 4.4;
+      const unlocked = spec.keysRequired === 0 || cfg.collectedKeySet.has(i);
+      const orb = new THREE.Mesh(
+        this.storyGeos.gateLockOrbGeo,
+        unlocked ? this.gateUnlockedOrbMat : this.gateLockedOrbMat,
+      );
+      orb.position.set(span, 4.75, 0);
+      gateGroup.add(orb);
+      cfg.gateLockOrbs.push(orb);
+    }
+
+    chunk.group.add(gateGroup);
+    chunk.lightAnchors.push({
+      pos: new THREE.Vector3(_p.x, _p.y + 4.8, _p.z),
+      color: 0xfbbf24,
+      intensity: 2.0,
+      distance: 20,
+    });
+  }
+
+  private refreshGateLockOrbs(): void {
+    const cfg = this.storyConfig;
+    if (!cfg || cfg.gateLockOrbs.length === 0) return;
+    for (let i = 0; i < cfg.gateLockOrbs.length; i++) {
+      const orb = cfg.gateLockOrbs[i]!;
+      const unlocked = cfg.spec.keysRequired === 0 || cfg.collectedKeySet.has(i);
+      orb.material = unlocked ? this.gateUnlockedOrbMat : this.gateLockedOrbMat;
     }
   }
 
@@ -1846,6 +2554,12 @@ export class EndlessTrackManager {
         return this.hazardRedMat;
       case 'hazardAmber':
         return this.hazardAmberMat;
+      case 'hazardJump':
+        return this.jumpCueMat;
+      case 'hazardDuck':
+        return this.duckCueMat;
+      case 'hazardSteer':
+        return this.steerCueMat;
       case 'crystalAmber':
         return this.crystalAmberMat;
       case 'flumeWall':
@@ -1855,6 +2569,12 @@ export class EndlessTrackManager {
       case 'waterfall':
         return this.waterfallMat;
     }
+  }
+
+  private getCueMaterial(action: HazardAction): THREE.MeshStandardMaterial {
+    if (action === 'JUMP') return this.jumpCueMat;
+    if (action === 'DUCK') return this.duckCueMat;
+    return this.steerCueMat;
   }
 
   private spawnObstacle(
@@ -1883,6 +2603,8 @@ export class EndlessTrackManager {
     let movingSpeed = 0;
     let collapsing = false;
 
+    // Disambiguated obstacle hitboxes: DUCK & STEER use maxY = 4.2 (> 3.89m jump apex)
+    // while JUMP uses minY = 0 & halfWidth >= 1.65 so only the matching action passes cleanly.
     switch (kind) {
       case 'low-barrier':
         label = 'Wooden Barrier (Jump!)';
@@ -1900,37 +2622,37 @@ export class EndlessTrackManager {
         label = 'Low Stone Arch (Duck!)';
         halfWidth = 1.72;
         minY = 1.18;
-        maxY = 3.2;
+        maxY = 4.2;
         break;
       case 'hanging-stalactite':
         label = 'Hanging Stalactites (Duck!)';
         halfWidth = 1.7;
         minY = 1.18;
-        maxY = 3.4;
+        maxY = 4.2;
         break;
       case 'fallen-tree':
         label = 'Fallen Tree (Steer!)';
         halfWidth = 0.42;
         minY = 0;
-        maxY = 2.85;
+        maxY = 4.2;
         break;
       case 'rock-formation':
         label = 'Boulder Spire (Steer!)';
         halfWidth = 0.42;
         minY = 0;
-        maxY = 2.95;
+        maxY = 4.2;
         break;
       case 'mine-equipment':
         label = 'Stalled Ore Cart (Steer!)';
         halfWidth = 0.42;
         minY = 0;
-        maxY = 2.75;
+        maxY = 4.2;
         break;
       case 'moving-cart':
         label = 'Swinging Ore Pendulum (Time Steer!)';
         halfWidth = 0.4;
         minY = 0;
-        maxY = 2.8;
+        maxY = 4.2;
         movingAmp = 0.72;
         movingSpeed = 2.0;
         break;
@@ -1938,20 +2660,20 @@ export class EndlessTrackManager {
         label = 'Collapsing Timber Brace (Steer!)';
         halfWidth = 0.42;
         minY = 0;
-        maxY = 2.85;
+        maxY = 4.2;
         collapsing = true;
         break;
       case 'water-buoy':
         label = 'Whirlpool Buoy (Steer!)';
         halfWidth = 0.42;
         minY = 0;
-        maxY = 2.75;
+        maxY = 4.2;
         break;
       case 'water-gate':
         label = 'Low Splash Gate (Duck!)';
         halfWidth = 1.75;
         minY = 1.18;
-        maxY = 3.2;
+        maxY = 4.2;
         break;
     }
 
@@ -1962,6 +2684,45 @@ export class EndlessTrackManager {
       m.receiveShadow = true;
       mesh.add(m);
     }
+
+    // Attach 3D action shape cue + optional colour-blind text plaque in oncoming-player frame (+X=right, +Z=toward player)
+    const spec = getHazardSpec(kind);
+    const cueHolder = new THREE.Group();
+    cueHolder.rotation.y = Math.PI;
+    const cueMat = this.getCueMaterial(spec.action);
+
+    let labelMesh: THREE.Mesh | undefined;
+    if (spec.action === 'JUMP') {
+      const chev = new THREE.Mesh(this.cueGeos.upChevronGeo, cueMat);
+      chev.position.set(0, 1.56, 0.25);
+      cueHolder.add(chev);
+
+      labelMesh = new THREE.Mesh(this.cueGeos.labelPlaneGeo, this.labelMats.JUMP);
+      labelMesh.position.set(0, 2.22, 0.25);
+      labelMesh.visible = this.colorBlindAssist;
+      cueHolder.add(labelMesh);
+    } else if (spec.action === 'DUCK') {
+      const chev = new THREE.Mesh(this.cueGeos.downChevronGeo, cueMat);
+      chev.position.set(0, 2.15, 0.36);
+      cueHolder.add(chev);
+
+      labelMesh = new THREE.Mesh(this.cueGeos.labelPlaneGeo, this.labelMats.DUCK);
+      labelMesh.position.set(0, 2.82, 0.36);
+      labelMesh.visible = this.colorBlindAssist;
+      cueHolder.add(labelMesh);
+    } else {
+      const safeDir = resolveSteerSafeDirection(laneOffset, branchSide);
+      const arrow = new THREE.Mesh(this.cueGeos.sideArrowGeo, cueMat);
+      arrow.position.set(safeDir * 0.96, 0.12, 1.35);
+      arrow.rotation.y = safeDir > 0 ? 0 : Math.PI;
+      cueHolder.add(arrow);
+
+      labelMesh = new THREE.Mesh(this.cueGeos.labelPlaneGeo, this.labelMats.STEER);
+      labelMesh.position.set(0, 2.48, 0.56);
+      labelMesh.visible = this.colorBlindAssist;
+      cueHolder.add(labelMesh);
+    }
+    mesh.add(cueHolder);
 
     chunk.group.add(mesh);
     chunk.obstacles.push({
@@ -1981,8 +2742,11 @@ export class EndlessTrackManager {
       collapsing,
       triggered: false,
       nearMissed: false,
+      telegraphed: false,
+      cleared: false,
       worldPos,
       mesh,
+      labelMesh,
     });
   }
 
@@ -2156,6 +2920,8 @@ export class EndlessTrackManager {
     onObstacleCollision: (event: EndlessCollisionEvent) => void,
     onNearMiss: (worldPos: THREE.Vector3) => void,
     onWaterSectionExited: () => void,
+    currentSpeed = 14,
+    telegraphCallbacks?: EndlessTelegraphCallbacks,
   ): EndlessApproachHint | null {
     const safeDt = Math.min(Math.max(dt, 0.0001), 0.1);
     this.elapsed += safeDt;
@@ -2207,6 +2973,8 @@ export class EndlessTrackManager {
     const magnetBonus = (magnetLevel - 1) * 0.25;
     let nearestApproach: EndlessApproachHint | null = null;
     let nearestDist = Infinity;
+
+    const upcomingObs: Array<{ obs: EndlessObstacle; obsLane: number }> = [];
 
     // 2. Update collectibles & obstacles across active chunks
     for (const chunk of this.chunks) {
@@ -2302,6 +3070,10 @@ export class EndlessTrackManager {
         if (!branchMatch) continue;
 
         const dDist = obs.worldDist - playerDist;
+        if (dDist >= -0.25 && dDist <= 95) {
+          upcomingObs.push({ obs, obsLane });
+        }
+
         const effLane = chunk.isBranch
           ? playerLaneOffset + activeBranchSide * 1.75 * this.branchSpread(obs.u)
           : playerLaneOffset;
@@ -2312,6 +3084,7 @@ export class EndlessTrackManager {
 
         if (Math.abs(dDist) < 1.15 && lateralHit && verticalHit) {
           obs.triggered = true;
+          const spec = getHazardSpec(obs.kind);
           chunk.curve.getTangentAt(obs.u, _t).normalize();
           obs.mesh.rotation.x = 0.55;
           obs.mesh.position.y -= 0.32;
@@ -2319,22 +3092,152 @@ export class EndlessTrackManager {
           this.spawnImpactDebris(obs.worldPos, _t, obs.kind, 18);
           onObstacleCollision({
             kind: obs.kind,
+            action: spec.action,
             label: obs.label,
+            failReason: formatHazardCrashReason(obs.kind, obsLane, obs.branchSide),
             worldPos: obs.worldPos.clone(),
           });
-        } else if (!obs.nearMissed && dDist < -1.2 && dDist > -5.5) {
-          const nearLateral = laneGap < obs.halfWidth + 0.92;
-          if (nearLateral || (verticalHit === false && lateralHit)) {
-            obs.nearMissed = true;
-            if (obs.collapsing) {
-              chunk.curve.getTangentAt(obs.u, _t).normalize();
-              obs.mesh.rotation.z = 0.42;
-              this.spawnImpactDebris(obs.worldPos, _t, obs.kind, 10);
+        } else {
+          if (!obs.cleared && dDist < -1.15 && dDist > -8.0) {
+            obs.cleared = true;
+            const spec = getHazardSpec(obs.kind);
+            const ringPos = obs.worldPos.clone();
+            ringPos.y += spec.action === 'JUMP' ? 1.55 : spec.action === 'DUCK' ? 0.95 : 1.3;
+            this.spawnBurst(ringPos, spec.colorHex, 10, 5.4);
+            telegraphCallbacks?.onHazardCleared?.({
+              action: spec.action,
+              kind: obs.kind,
+              worldPos: ringPos,
+              colorHex: spec.colorHex,
+              cssColor: spec.cssColor,
+            });
+          }
+          if (!obs.nearMissed && dDist < -1.2 && dDist > -5.5) {
+            const nearLateral = laneGap < obs.halfWidth + 0.92;
+            if (nearLateral || (verticalHit === false && lateralHit)) {
+              obs.nearMissed = true;
+              if (obs.collapsing) {
+                chunk.curve.getTangentAt(obs.u, _t).normalize();
+                obs.mesh.rotation.z = 0.42;
+                this.spawnImpactDebris(obs.worldPos, _t, obs.kind, 10);
+              }
+              onNearMiss(obs.worldPos.clone());
             }
-            onNearMiss(obs.worldPos.clone());
           }
         }
       }
+    }
+
+    // 2a. Story Keys & Prison Gate checks
+    if (this.storyConfig) {
+      for (const key of this.storyKeys) {
+        if (key.collected) continue;
+        key.keyMesh.rotation.y = this.elapsed * 2.6 + key.keyIndex;
+        key.haloMesh.rotation.x = Math.sin(this.elapsed * 2.2) * 0.45;
+        key.haloMesh.rotation.y = -this.elapsed * 1.9;
+        key.group.position.y = key.worldPos.y + Math.sin(this.elapsed * 3.1 + key.keyIndex) * 0.16;
+
+        if (!riding) continue;
+        const dDist = key.worldDist - playerDist;
+        const laneDiff = Math.abs(key.laneOffset - playerLaneOffset);
+        const heightDiff = Math.abs(key.heightOffset - (1.28 + playerJumpHeight));
+        if (Math.abs(dDist) <= 2.65 && laneDiff <= 1.28 && heightDiff <= 1.65) {
+          key.collected = true;
+          key.group.visible = false;
+          this.storyConfig.collectedKeySet.add(key.keyIndex);
+          this.refreshGateLockOrbs();
+          this.spawnBurst(key.worldPos, 0xffd754, 24, 9.5);
+          telegraphCallbacks?.onStoryKeyCollected?.({
+            keyIndex: key.keyIndex,
+            worldDist: key.worldDist,
+            worldPos: key.worldPos.clone(),
+          });
+        }
+      }
+
+      if (
+        riding &&
+        !this.storyConfig.gateTriggered &&
+        playerDist >= this.storyConfig.spec.gateDistanceMeters
+      ) {
+        this.storyConfig.gateTriggered = true;
+        telegraphCallbacks?.onStoryGateReached?.({
+          level: this.storyConfig.spec.level,
+          gateDist: this.storyConfig.spec.gateDistanceMeters,
+        });
+      }
+    }
+
+    // 2b. Telegraph ground markers + single nearest HUD prompt (2.5s lead time)
+    upcomingObs.sort((a, b) => a.obs.worldDist - b.obs.worldDist);
+    const speedForLead = Math.max(8, currentSpeed);
+
+    if (riding && upcomingObs.length > 0) {
+      const first = upcomingObs[0]!;
+      const inWindow = isWithinTelegraphWindow(
+        playerDist,
+        first.obs.worldDist,
+        speedForLead,
+        DEFAULT_TELEGRAPH_LEAD_SECONDS,
+      );
+      if (inWindow) {
+        const prompt = formatHazardPrompt(first.obs.kind, first.obsLane, first.obs.branchSide);
+        if (!first.obs.telegraphed) {
+          first.obs.telegraphed = true;
+          telegraphCallbacks?.onTelegraph?.(prompt.action, first.obs.kind);
+        }
+        telegraphCallbacks?.onTelegraphHud?.({
+          obstacleId: first.obs.id,
+          action: prompt.action,
+          icon: prompt.icon,
+          word: prompt.word,
+          color: prompt.color,
+        });
+      } else {
+        telegraphCallbacks?.onTelegraphHud?.(null);
+      }
+    } else {
+      telegraphCallbacks?.onTelegraphHud?.(null);
+    }
+
+    for (let sIdx = 0; sIdx < this.groundTelegraphPool.length; sIdx++) {
+      const slot = this.groundTelegraphPool[sIdx]!;
+      const item = upcomingObs[sIdx];
+      if (!riding || !item) {
+        slot.group.visible = false;
+        continue;
+      }
+      const markerDist = computeTelegraphMarkerDistance(
+        item.obs.worldDist,
+        speedForLead,
+        DEFAULT_TELEGRAPH_LEAD_SECONDS,
+      );
+      if (markerDist < playerDist - 1.5 || item.obs.worldDist < playerDist + 0.4) {
+        slot.group.visible = false;
+        continue;
+      }
+      const sample = this.sampleAtDistance(
+        markerDist,
+        item.obs.branchSide !== 0 ? item.obs.branchSide : activeBranchSide,
+      );
+      const spec = getHazardSpec(item.obs.kind);
+      const cueMat = this.getCueMaterial(spec.action);
+      slot.group.visible = true;
+      slot.group.position.copy(sample.pos);
+      slot.group.position.y += 0.06;
+      slot.group.rotation.set(0, Math.atan2(-sample.tangent.x, -sample.tangent.z), 0);
+
+      slot.padMesh.material = cueMat;
+      slot.upMesh.visible = spec.action === 'JUMP';
+      slot.downMesh.visible = spec.action === 'DUCK';
+      slot.arrowMesh.visible = spec.action === 'STEER';
+      if (spec.action === 'STEER') {
+        const dir = resolveSteerSafeDirection(item.obsLane, item.obs.branchSide);
+        slot.arrowMesh.position.set(dir * 0.45, 0.09, 0);
+        slot.arrowMesh.rotation.y = dir > 0 ? 0 : Math.PI;
+      }
+      slot.labelMesh.material = this.labelMats[spec.action];
+      slot.labelMesh.visible = this.colorBlindAssist;
     }
 
     // 3. Update pooled particles
@@ -2535,6 +3438,11 @@ export class EndlessTrackManager {
       entry.tex.dispose();
     }
     this.milepostSignCache.clear();
+    for (const tex of this.labelTextures) {
+      tex.dispose();
+    }
+    this.labelTextures.length = 0;
+    this.groundTelegraphPool.length = 0;
     this.waterTex?.dispose();
     this.waterNormalTex?.dispose();
     this.waterfallTex?.dispose();

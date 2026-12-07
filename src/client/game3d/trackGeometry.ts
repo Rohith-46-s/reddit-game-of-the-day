@@ -20,6 +20,9 @@ export type HurdleMaterialKey =
   | 'rail'
   | 'hazardRed'
   | 'hazardAmber'
+  | 'hazardJump'
+  | 'hazardDuck'
+  | 'hazardSteer'
   | 'crystalAmber'
   | 'flumeWall'
   | 'foam'
@@ -420,6 +423,97 @@ export function createSharedTrackGeos(track: THREE.BufferGeometry[]): SharedTrac
   };
 }
 
+export interface SharedHazardCueGeos {
+  upChevronGeo: THREE.BufferGeometry;
+  downChevronGeo: THREE.BufferGeometry;
+  sideArrowGeo: THREE.BufferGeometry;
+  floorRingGeo: THREE.BufferGeometry;
+  labelPlaneGeo: THREE.BufferGeometry;
+}
+
+function buildExtrudedShapeGeo(
+  points: ReadonlyArray<readonly [number, number]>,
+  depth: number,
+): THREE.BufferGeometry {
+  const shape = new THREE.Shape();
+  shape.moveTo(points[0]![0], points[0]![1]);
+  for (let i = 1; i < points.length; i++) {
+    shape.lineTo(points[i]![0], points[i]![1]);
+  }
+  shape.closePath();
+  const geo = new THREE.ExtrudeGeometry(shape, {
+    depth,
+    bevelEnabled: true,
+    bevelThickness: 0.03,
+    bevelSize: 0.03,
+    bevelSegments: 1,
+  });
+  geo.center();
+  return geo;
+}
+
+export function createHazardCueGeos(track: THREE.BufferGeometry[]): SharedHazardCueGeos {
+  // Bold upward chevron (▲)
+  const upChevronGeo = buildExtrudedShapeGeo(
+    [
+      [0, 0.42],
+      [0.52, -0.14],
+      [0.34, -0.34],
+      [0, 0.06],
+      [-0.34, -0.34],
+      [-0.52, -0.14],
+    ],
+    0.12,
+  );
+  track.push(upChevronGeo);
+
+  // Bold downward chevron (▼)
+  const downChevronGeo = buildExtrudedShapeGeo(
+    [
+      [0, -0.42],
+      [-0.52, 0.14],
+      [-0.34, 0.34],
+      [0, -0.06],
+      [0.34, 0.34],
+      [0.52, 0.14],
+    ],
+    0.12,
+  );
+  track.push(downChevronGeo);
+
+  // Bold sideways track-floor arrow pointing +X (rotate Y by Math.PI for -X left)
+  const sideArrowGeo = buildExtrudedShapeGeo(
+    [
+      [0.64, 0],
+      [0.12, 0.44],
+      [0.12, 0.18],
+      [-0.64, 0.18],
+      [-0.64, -0.18],
+      [0.12, -0.18],
+      [0.12, -0.44],
+    ],
+    0.12,
+  );
+  sideArrowGeo.rotateX(-Math.PI / 2);
+  track.push(sideArrowGeo);
+
+  // Flat track-pad strip for ground telegraph markers
+  const floorRingGeo = new THREE.BoxGeometry(2.36, 0.06, 0.46);
+  track.push(floorRingGeo);
+
+  // High-contrast label plaque facing +Z
+  const labelPlaneGeo = new THREE.PlaneGeometry(1.68, 0.56);
+  track.push(labelPlaneGeo);
+
+  return {
+    upChevronGeo,
+    downChevronGeo,
+    sideArrowGeo,
+    floorRingGeo,
+    labelPlaneGeo,
+  };
+}
+
 export function buildSharedHurdleKits(
   track: THREE.BufferGeometry[],
   foliageCanopyGeo: THREE.BufferGeometry,
@@ -457,13 +551,13 @@ export function buildSharedHurdleKits(
     {
       geo: normalizeAndMergeParts(
         [
-          { geo: new THREE.BoxGeometry(3.34, 0.16, 0.34), pos: [0, 0.92, 0] },
-          { geo: new THREE.OctahedronGeometry(0.14, 0), pos: [-1.42, 1.08, 0] },
-          { geo: new THREE.OctahedronGeometry(0.14, 0), pos: [1.42, 1.08, 0] },
+          { geo: new THREE.BoxGeometry(3.38, 0.22, 0.38), pos: [0, 0.92, 0] },
+          { geo: new THREE.OctahedronGeometry(0.16, 0), pos: [-1.42, 1.12, 0] },
+          { geo: new THREE.OctahedronGeometry(0.16, 0), pos: [1.42, 1.12, 0] },
         ],
         track,
       ),
-      matKey: 'hazardAmber',
+      matKey: 'hazardJump',
       castShadow: false,
     },
   ];
@@ -497,38 +591,29 @@ export function buildSharedHurdleKits(
     {
       geo: normalizeAndMergeParts(
         [
-          { geo: new THREE.CylinderGeometry(0.09, 0.11, 1.12, 8), pos: [-1.35, 0.44, -0.82] },
-          { geo: new THREE.CylinderGeometry(0.09, 0.11, 1.12, 8), pos: [1.35, 0.44, -0.82] },
-          { geo: new THREE.BoxGeometry(3.05, 0.08, 0.24), pos: [0, 0.06, -0.92] },
+          { geo: new THREE.CylinderGeometry(0.1, 0.12, 1.16, 8), pos: [-1.35, 0.44, -0.82] },
+          { geo: new THREE.CylinderGeometry(0.1, 0.12, 1.16, 8), pos: [1.35, 0.44, -0.82] },
+          { geo: new THREE.BoxGeometry(3.15, 0.16, 0.3), pos: [0, 0.1, -0.92] },
+          { geo: new THREE.OctahedronGeometry(0.22, 0), pos: [-1.35, 1.08, -0.82] },
+          { geo: new THREE.OctahedronGeometry(0.22, 0), pos: [1.35, 1.08, -0.82] },
         ],
         track,
       ),
-      matKey: 'hazardAmber',
-      castShadow: false,
-    },
-    {
-      geo: normalizeAndMergeParts(
-        [
-          { geo: new THREE.BoxGeometry(2.96, 0.1, 1.8), pos: [0, -0.06, 0] },
-          { geo: new THREE.OctahedronGeometry(0.2, 0), pos: [-1.35, 1.06, -0.82] },
-          { geo: new THREE.OctahedronGeometry(0.2, 0), pos: [1.35, 1.06, -0.82] },
-        ],
-        track,
-      ),
-      matKey: 'hazardRed',
+      matKey: 'hazardJump',
       castShadow: false,
     },
   ];
 
-  // 3. Low Stone & Timber Overhead Gantry (Duck! minY=1.18, maxY=3.2)
+  // 3. Low Stone & Timber Overhead Gantry (Duck! minY=1.18, maxY=4.2 - jump blocked!)
   const overheadBeam: HurdleKitPart[] = [
     {
       geo: normalizeAndMergeParts(
         [
-          { geo: new THREE.BoxGeometry(0.56, 2.55, 0.56), pos: [-1.76, 0.92, 0] },
-          { geo: new THREE.BoxGeometry(0.56, 2.55, 0.56), pos: [1.76, 0.92, 0] },
+          { geo: new THREE.BoxGeometry(0.56, 4.1, 0.58), pos: [-1.76, 1.82, 0] },
+          { geo: new THREE.BoxGeometry(0.56, 4.1, 0.58), pos: [1.76, 1.82, 0] },
           { geo: new THREE.BoxGeometry(0.76, 0.42, 0.76), pos: [-1.76, -0.2, 0] },
           { geo: new THREE.BoxGeometry(0.76, 0.42, 0.76), pos: [1.76, -0.2, 0] },
+          { geo: new THREE.BoxGeometry(3.96, 1.35, 0.52), pos: [0, 3.22, 0] },
         ],
         track,
       ),
@@ -538,7 +623,8 @@ export function buildSharedHurdleKits(
     {
       geo: normalizeAndMergeParts(
         [
-          { geo: new THREE.BoxGeometry(3.86, 0.52, 0.58), pos: [0, 1.68, 0] },
+          { geo: new THREE.BoxGeometry(3.86, 0.62, 0.6), pos: [0, 1.72, 0] },
+          { geo: new THREE.BoxGeometry(3.86, 0.55, 0.56), pos: [0, 2.34, 0] },
           { geo: new THREE.BoxGeometry(0.24, 0.72, 0.24), pos: [-1.32, 1.38, 0], rot: [0, 0, -0.75] },
           { geo: new THREE.BoxGeometry(0.24, 0.72, 0.24), pos: [1.32, 1.38, 0], rot: [0, 0, 0.75] },
         ],
@@ -550,23 +636,23 @@ export function buildSharedHurdleKits(
     {
       geo: normalizeAndMergeParts(
         [
-          { geo: new THREE.BoxGeometry(3.62, 0.16, 0.64), pos: [0, 1.32, 0] },
-          { geo: new THREE.OctahedronGeometry(0.14, 0), pos: [-0.95, 1.24, 0.34] },
-          { geo: new THREE.OctahedronGeometry(0.14, 0), pos: [0.95, 1.24, 0.34] },
+          { geo: new THREE.BoxGeometry(3.74, 0.22, 0.66), pos: [0, 1.28, 0] },
+          { geo: new THREE.OctahedronGeometry(0.16, 0), pos: [-0.95, 1.18, 0.34] },
+          { geo: new THREE.OctahedronGeometry(0.16, 0), pos: [0.95, 1.18, 0.34] },
         ],
         track,
       ),
-      matKey: 'hazardRed',
+      matKey: 'hazardDuck',
       castShadow: false,
     },
   ];
 
-  // 4. Hanging Stalactites (Duck! minY=1.18, maxY=3.4)
+  // 4. Hanging Stalactites (Duck! minY=1.18, maxY=4.2 - solid stone lintel blocks jumping)
   const hangingStalactite: HurdleKitPart[] = [
     {
       geo: normalizeAndMergeParts(
         [
-          { geo: new THREE.BoxGeometry(3.8, 0.58, 0.92), pos: [0, 2.74, 0] },
+          { geo: new THREE.BoxGeometry(3.92, 1.78, 0.94), pos: [0, 3.2, 0] },
           { geo: new THREE.ConeGeometry(0.38, 0.95, 6), pos: [-1.18, 2.1, 0.08], rot: [Math.PI, 0.2, 0] },
           { geo: new THREE.ConeGeometry(0.42, 1.05, 6), pos: [0.0, 2.08, -0.06], rot: [Math.PI, 0.5, 0] },
           { geo: new THREE.ConeGeometry(0.38, 0.95, 6), pos: [1.18, 2.1, 0.08], rot: [Math.PI, -0.2, 0] },
@@ -579,25 +665,26 @@ export function buildSharedHurdleKits(
     {
       geo: normalizeAndMergeParts(
         [
-          { geo: new THREE.ConeGeometry(0.26, 1.22, 6), pos: [-1.05, 1.84, 0], rot: [Math.PI, 0, 0] },
-          { geo: new THREE.ConeGeometry(0.3, 1.32, 6), pos: [-0.35, 1.88, 0.05], rot: [Math.PI, 0.4, 0] },
-          { geo: new THREE.ConeGeometry(0.3, 1.32, 6), pos: [0.35, 1.88, -0.05], rot: [Math.PI, 0.8, 0] },
-          { geo: new THREE.ConeGeometry(0.26, 1.22, 6), pos: [1.05, 1.84, 0], rot: [Math.PI, 0.2, 0] },
+          { geo: new THREE.ConeGeometry(0.28, 1.26, 6), pos: [-1.05, 1.82, 0], rot: [Math.PI, 0, 0] },
+          { geo: new THREE.ConeGeometry(0.32, 1.36, 6), pos: [-0.35, 1.86, 0.05], rot: [Math.PI, 0.4, 0] },
+          { geo: new THREE.ConeGeometry(0.32, 1.36, 6), pos: [0.35, 1.86, -0.05], rot: [Math.PI, 0.8, 0] },
+          { geo: new THREE.ConeGeometry(0.28, 1.26, 6), pos: [1.05, 1.82, 0], rot: [Math.PI, 0.2, 0] },
+          { geo: new THREE.BoxGeometry(3.64, 0.16, 0.68), pos: [0, 2.26, 0] },
         ],
         track,
       ),
-      matKey: 'crystalAmber',
+      matKey: 'hazardDuck',
       castShadow: false,
     },
   ];
 
-  // 5. Fallen Forest Trunk (Steer! halfWidth=0.42, minY=0, maxY=2.85)
+  // 5. Fallen Forest Trunk (Steer! halfWidth=0.42, minY=0, maxY=4.2)
   const fallenTree: HurdleKitPart[] = [
     {
       geo: normalizeAndMergeParts(
         [
-          { geo: new THREE.CylinderGeometry(0.3, 0.44, 2.75, 8), pos: [0, 1.15, 0], rot: [0.06, 0, 0.16] },
-          { geo: new THREE.CylinderGeometry(0.14, 0.22, 0.85, 6), pos: [-0.24, 1.85, 0.18], rot: [0.45, 0.2, 0.65] },
+          { geo: new THREE.CylinderGeometry(0.3, 0.46, 3.75, 8), pos: [0, 1.65, 0], rot: [0.05, 0, 0.1] },
+          { geo: new THREE.CylinderGeometry(0.14, 0.22, 0.85, 6), pos: [-0.24, 2.25, 0.18], rot: [0.45, 0.2, 0.65] },
           { geo: new THREE.CylinderGeometry(0.16, 0.24, 0.65, 6), pos: [0.16, 0.02, -0.22], rot: [-0.8, 0, -0.5] },
         ],
         track,
@@ -608,24 +695,32 @@ export function buildSharedHurdleKits(
     {
       geo: normalizeAndMergeParts(
         [
-          { geo: foliageCanopyGeo, pos: [-0.14, 2.38, 0.05], scale: [0.32, 0.34, 0.32], keepSource: true },
-          { geo: foliageCanopyGeo, pos: [-0.38, 2.15, 0.34], rot: [0, 0.8, 0], scale: [0.22, 0.22, 0.22], keepSource: true },
+          { geo: foliageCanopyGeo, pos: [-0.14, 3.35, 0.05], scale: [0.34, 0.36, 0.34], keepSource: true },
+          { geo: foliageCanopyGeo, pos: [-0.38, 2.75, 0.34], rot: [0, 0.8, 0], scale: [0.24, 0.24, 0.24], keepSource: true },
         ],
         track,
       ),
       matKey: 'moss',
       castShadow: false,
     },
+    {
+      geo: normalizeAndMergeParts(
+        [{ geo: new THREE.CylinderGeometry(0.45, 0.47, 0.26, 10), pos: [-0.08, 1.32, 0.04], rot: [0.05, 0, 0.1] }],
+        track,
+      ),
+      matKey: 'hazardSteer',
+      castShadow: false,
+    },
   ];
 
-  // 6. Rock Spire Formation (Steer! halfWidth=0.42, minY=0, maxY=2.95)
+  // 6. Rock Spire Formation (Steer! halfWidth=0.42, minY=0, maxY=4.2)
   const rockFormation: HurdleKitPart[] = [
     {
       geo: normalizeAndMergeParts(
         [
           { geo: new THREE.DodecahedronGeometry(0.68, 0), pos: [0, 0.38, 0], scale: [1.0, 0.9, 1.05] },
-          { geo: new THREE.DodecahedronGeometry(0.52, 0), pos: [0.04, 1.24, -0.05], rot: [0.2, 0.6, 0.1] },
-          { geo: new THREE.ConeGeometry(0.42, 1.28, 6), pos: [0, 2.15, 0], rot: [0, 0.3, -0.08] },
+          { geo: new THREE.DodecahedronGeometry(0.56, 0), pos: [0.04, 1.45, -0.05], rot: [0.2, 0.6, 0.1] },
+          { geo: new THREE.ConeGeometry(0.46, 2.15, 6), pos: [0, 2.85, 0], rot: [0, 0.3, -0.06] },
         ],
         track,
       ),
@@ -635,22 +730,24 @@ export function buildSharedHurdleKits(
     {
       geo: normalizeAndMergeParts(
         [
-          { geo: new THREE.OctahedronGeometry(0.24, 0), pos: [0, 2.86, 0] },
-          { geo: new THREE.ConeGeometry(0.14, 0.48, 5), pos: [0.28, 1.56, 0.22], rot: [0.35, 0, -0.45] },
+          { geo: new THREE.OctahedronGeometry(0.28, 0), pos: [0, 3.88, 0] },
+          { geo: new THREE.TorusGeometry(0.5, 0.08, 6, 12), pos: [0, 1.38, 0], rot: [Math.PI / 2, 0, 0] },
+          { geo: new THREE.ConeGeometry(0.14, 0.48, 5), pos: [0.28, 1.76, 0.22], rot: [0.35, 0, -0.45] },
         ],
         track,
       ),
-      matKey: 'hazardRed',
+      matKey: 'hazardSteer',
       castShadow: false,
     },
   ];
 
-  // 7. Stalled Mine Equipment Ore Cart (Steer! halfWidth=0.42, minY=0, maxY=2.75)
+  // 7. Stalled Mine Equipment Ore Cart + Tall Ore Stack (Steer! halfWidth=0.42, minY=0, maxY=4.2)
   const mineEquipment: HurdleKitPart[] = [
     {
       geo: normalizeAndMergeParts(
         [
-          { geo: new THREE.BoxGeometry(0.9, 0.92, 1.42), pos: [0, 0.72, 0] },
+          { geo: new THREE.BoxGeometry(0.9, 1.05, 1.42), pos: [0, 0.78, 0] },
+          { geo: new THREE.BoxGeometry(0.76, 1.25, 1.12), pos: [0, 1.92, 0] },
           { geo: new THREE.CylinderGeometry(0.2, 0.2, 0.96, 10), pos: [0, 0.14, -0.46], rot: [0, 0, Math.PI / 2] },
           { geo: new THREE.CylinderGeometry(0.2, 0.2, 0.96, 10), pos: [0, 0.14, 0.46], rot: [0, 0, Math.PI / 2] },
           { geo: new THREE.BoxGeometry(0.98, 0.14, 1.5), pos: [0, 0.3, 0] },
@@ -663,20 +760,20 @@ export function buildSharedHurdleKits(
     {
       geo: normalizeAndMergeParts(
         [
-          { geo: new THREE.BoxGeometry(0.96, 0.16, 1.48), pos: [0, 1.24, 0] },
-          { geo: new THREE.OctahedronGeometry(0.18, 0), pos: [0, 2.28, 0.44] },
+          { geo: new THREE.BoxGeometry(0.96, 0.2, 1.48), pos: [0, 1.32, 0] },
+          { geo: new THREE.BoxGeometry(0.82, 0.18, 1.16), pos: [0, 2.52, 0] },
         ],
         track,
       ),
-      matKey: 'hazardAmber',
+      matKey: 'hazardSteer',
       castShadow: false,
     },
     {
       geo: normalizeAndMergeParts(
         [
-          { geo: new THREE.ConeGeometry(0.32, 0.78, 6), pos: [0, 1.72, -0.08] },
-          { geo: new THREE.ConeGeometry(0.24, 0.56, 6), pos: [0.22, 1.54, 0.28], rot: [0.2, 0.5, -0.24] },
-          { geo: new THREE.ConeGeometry(0.22, 0.52, 6), pos: [-0.22, 1.52, 0.2], rot: [-0.2, 0.2, 0.28] },
+          { geo: new THREE.ConeGeometry(0.32, 1.12, 6), pos: [0, 3.18, -0.08] },
+          { geo: new THREE.ConeGeometry(0.24, 0.72, 6), pos: [0.22, 2.92, 0.28], rot: [0.2, 0.5, -0.24] },
+          { geo: new THREE.ConeGeometry(0.22, 0.66, 6), pos: [-0.22, 2.88, 0.2], rot: [-0.2, 0.2, 0.28] },
         ],
         track,
       ),
@@ -685,13 +782,13 @@ export function buildSharedHurdleKits(
     },
   ];
 
-  // 8. Swinging Ore Pendulum (Time Steer! halfWidth=0.40, minY=0, maxY=2.8)
+  // 8. Swinging Ore Pendulum (Time Steer! halfWidth=0.40, minY=0, maxY=4.2)
   const movingCart: HurdleKitPart[] = [
     {
       geo: normalizeAndMergeParts(
         [
-          { geo: new THREE.CylinderGeometry(0.06, 0.06, 1.65, 8), pos: [0, 2.55, 0] },
-          { geo: new THREE.BoxGeometry(0.46, 0.28, 0.46), pos: [0, 1.98, 0] },
+          { geo: new THREE.CylinderGeometry(0.08, 0.08, 2.45, 8), pos: [0, 2.95, 0] },
+          { geo: new THREE.BoxGeometry(0.5, 0.34, 0.5), pos: [0, 2.25, 0] },
         ],
         track,
       ),
@@ -701,34 +798,34 @@ export function buildSharedHurdleKits(
     {
       geo: normalizeAndMergeParts(
         [
-          { geo: new THREE.CylinderGeometry(0.42, 0.42, 1.45, 12), pos: [0, 1.05, 0] },
+          { geo: new THREE.CylinderGeometry(0.42, 0.42, 1.75, 12), pos: [0, 1.22, 0] },
           { geo: new THREE.SphereGeometry(0.42, 10, 8), pos: [0, 0.34, 0] },
         ],
         track,
       ),
-      matKey: 'hazardRed',
+      matKey: 'hazardSteer',
       castShadow: true,
     },
     {
       geo: normalizeAndMergeParts(
         [
-          { geo: new THREE.TorusGeometry(0.45, 0.085, 6, 14), pos: [0, 1.45, 0], rot: [Math.PI / 2, 0, 0] },
-          { geo: new THREE.TorusGeometry(0.45, 0.085, 6, 14), pos: [0, 0.65, 0], rot: [Math.PI / 2, 0, 0] },
+          { geo: new THREE.TorusGeometry(0.46, 0.09, 6, 14), pos: [0, 1.65, 0], rot: [Math.PI / 2, 0, 0] },
+          { geo: new THREE.TorusGeometry(0.46, 0.09, 6, 14), pos: [0, 0.75, 0], rot: [Math.PI / 2, 0, 0] },
         ],
         track,
       ),
-      matKey: 'hazardAmber',
+      matKey: 'hazardRed',
       castShadow: false,
     },
   ];
 
-  // 9. Collapsing Timber Brace (Steer! halfWidth=0.42, minY=0, maxY=2.85)
+  // 9. Collapsing Timber Brace (Steer! halfWidth=0.42, minY=0, maxY=4.2)
   const collapsingArch: HurdleKitPart[] = [
     {
       geo: normalizeAndMergeParts(
         [
-          { geo: new THREE.BoxGeometry(0.46, 2.65, 0.46), pos: [0, 1.08, 0], rot: [0.12, 0, 0.14] },
-          { geo: new THREE.BoxGeometry(0.24, 1.45, 0.24), pos: [-0.26, 0.55, 0.18], rot: [-0.22, 0, -0.45] },
+          { geo: new THREE.BoxGeometry(0.48, 3.65, 0.48), pos: [0, 1.58, 0], rot: [0.08, 0, 0.1] },
+          { geo: new THREE.BoxGeometry(0.24, 1.65, 0.24), pos: [-0.26, 0.62, 0.18], rot: [-0.22, 0, -0.45] },
         ],
         track,
       ),
@@ -738,18 +835,18 @@ export function buildSharedHurdleKits(
     {
       geo: normalizeAndMergeParts(
         [
-          { geo: new THREE.BoxGeometry(0.56, 0.16, 0.56), pos: [0.06, 1.45, 0.08], rot: [0.12, 0, 0.14] },
-          { geo: new THREE.BoxGeometry(0.54, 0.16, 0.54), pos: [-0.04, 0.65, -0.02], rot: [0.12, 0, 0.14] },
+          { geo: new THREE.BoxGeometry(0.6, 0.22, 0.6), pos: [0.06, 1.55, 0.08], rot: [0.08, 0, 0.1] },
+          { geo: new THREE.BoxGeometry(0.58, 0.22, 0.58), pos: [-0.04, 0.65, -0.02], rot: [0.08, 0, 0.1] },
         ],
         track,
       ),
-      matKey: 'iron',
-      castShadow: true,
+      matKey: 'hazardSteer',
+      castShadow: false,
     },
     {
       geo: normalizeAndMergeParts(
         [
-          { geo: new THREE.DodecahedronGeometry(0.58, 0), pos: [0.14, 2.38, 0.12], scale: [1.1, 0.72, 1.1] },
+          { geo: new THREE.DodecahedronGeometry(0.62, 0), pos: [0.12, 3.38, 0.12], scale: [1.1, 0.85, 1.1] },
         ],
         track,
       ),
@@ -758,24 +855,24 @@ export function buildSharedHurdleKits(
     },
   ];
 
-  // 10. Whirlpool Buoy (Steer! halfWidth=0.42, minY=0, maxY=2.75)
+  // 10. Whirlpool Buoy Beacon (Steer! halfWidth=0.42, minY=0, maxY=4.2)
   const waterBuoy: HurdleKitPart[] = [
     {
       geo: normalizeAndMergeParts(
         [
-          { geo: new THREE.CylinderGeometry(0.4, 0.48, 1.55, 10), pos: [0, 0.88, 0] },
-          { geo: new THREE.CylinderGeometry(0.18, 0.36, 0.55, 8), pos: [0, 1.88, 0] },
+          { geo: new THREE.CylinderGeometry(0.4, 0.48, 2.25, 10), pos: [0, 1.18, 0] },
+          { geo: new THREE.CylinderGeometry(0.2, 0.36, 1.15, 8), pos: [0, 2.75, 0] },
         ],
         track,
       ),
-      matKey: 'hazardRed',
+      matKey: 'hazardSteer',
       castShadow: true,
     },
     {
       geo: normalizeAndMergeParts(
         [
-          { geo: new THREE.TorusGeometry(0.52, 0.11, 8, 16), pos: [0, 0.22, 0], rot: [Math.PI / 2, 0, 0] },
-          { geo: new THREE.CylinderGeometry(0.44, 0.44, 0.22, 10), pos: [0, 1.12, 0] },
+          { geo: new THREE.TorusGeometry(0.54, 0.12, 8, 16), pos: [0, 0.24, 0], rot: [Math.PI / 2, 0, 0] },
+          { geo: new THREE.CylinderGeometry(0.46, 0.46, 0.24, 10), pos: [0, 1.32, 0] },
         ],
         track,
       ),
@@ -784,23 +881,23 @@ export function buildSharedHurdleKits(
     },
     {
       geo: normalizeAndMergeParts(
-        [{ geo: new THREE.SphereGeometry(0.22, 10, 8), pos: [0, 2.25, 0] }],
+        [{ geo: new THREE.SphereGeometry(0.26, 10, 8), pos: [0, 3.48, 0] }],
         track,
       ),
-      matKey: 'hazardAmber',
+      matKey: 'hazardRed',
       castShadow: false,
     },
   ];
 
-  // 11. Low Hydro Splash Gate (Duck! minY=1.18, maxY=3.2)
+  // 11. Low Hydro Splash Gate (Duck! minY=1.18, maxY=4.2 - tall top baffle blocks jumping)
   const waterGate: HurdleKitPart[] = [
     {
       geo: normalizeAndMergeParts(
         [
-          { geo: new THREE.CylinderGeometry(0.2, 0.24, 2.65, 8), pos: [-1.82, 1.05, 0] },
-          { geo: new THREE.CylinderGeometry(0.2, 0.24, 2.65, 8), pos: [1.82, 1.05, 0] },
-          { geo: new THREE.BoxGeometry(3.86, 0.56, 0.52), pos: [0, 1.68, 0] },
-          { geo: new THREE.BoxGeometry(3.86, 0.3, 0.44), pos: [0, 2.86, 0] },
+          { geo: new THREE.CylinderGeometry(0.22, 0.26, 4.1, 8), pos: [-1.82, 1.82, 0] },
+          { geo: new THREE.CylinderGeometry(0.22, 0.26, 4.1, 8), pos: [1.82, 1.82, 0] },
+          { geo: new THREE.BoxGeometry(3.86, 0.64, 0.54), pos: [0, 1.72, 0] },
+          { geo: new THREE.BoxGeometry(3.86, 1.15, 0.48), pos: [0, 3.25, 0] },
         ],
         track,
       ),
@@ -810,18 +907,18 @@ export function buildSharedHurdleKits(
     {
       geo: normalizeAndMergeParts(
         [
-          { geo: new THREE.BoxGeometry(3.66, 0.16, 0.56), pos: [0, 1.32, 0] },
-          { geo: new THREE.OctahedronGeometry(0.14, 0), pos: [-1.45, 1.24, 0.3] },
-          { geo: new THREE.OctahedronGeometry(0.14, 0), pos: [1.45, 1.24, 0.3] },
+          { geo: new THREE.BoxGeometry(3.72, 0.22, 0.6), pos: [0, 1.28, 0] },
+          { geo: new THREE.OctahedronGeometry(0.16, 0), pos: [-1.45, 1.18, 0.32] },
+          { geo: new THREE.OctahedronGeometry(0.16, 0), pos: [1.45, 1.18, 0.32] },
         ],
         track,
       ),
-      matKey: 'hazardRed',
+      matKey: 'hazardDuck',
       castShadow: false,
     },
     {
       geo: normalizeAndMergeParts(
-        [{ geo: new THREE.PlaneGeometry(3.4, 0.96), pos: [0, 2.34, 0] }],
+        [{ geo: new THREE.PlaneGeometry(3.4, 1.15), pos: [0, 2.38, 0] }],
         track,
       ),
       matKey: 'waterfall',
@@ -888,3 +985,133 @@ export function createMilepostLabelTexture(
   tex.needsUpdate = true;
   return tex;
 }
+
+export function createHazardLabelTexture(
+  actionText: 'JUMP' | 'DUCK' | 'STEER',
+  accentCss: string,
+): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 96;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.fillStyle = '#0c1220';
+  ctx.fillRect(0, 0, 256, 96);
+
+  ctx.strokeStyle = accentCss;
+  ctx.lineWidth = 8;
+  ctx.strokeRect(6, 6, 244, 84);
+
+  ctx.fillStyle = accentCss;
+  ctx.font = '900 48px system-ui, -apple-system, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(actionText, 128, 50);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+export interface SharedStoryGeos {
+  keyBodyGeo: THREE.BufferGeometry;
+  keyHaloGeo: THREE.TorusGeometry;
+  keyBeamGeo: THREE.CylinderGeometry;
+  gatePillarGeo: THREE.CylinderGeometry;
+  gateArchGeo: THREE.BoxGeometry;
+  gateLockOrbGeo: THREE.OctahedronGeometry;
+  gateBannerGeo: THREE.PlaneGeometry;
+}
+
+export function createStoryGeos(track: THREE.BufferGeometry[]): SharedStoryGeos {
+  const bow = new THREE.TorusGeometry(0.34, 0.09, 10, 18);
+  bow.translate(0, 0.44, 0);
+  const collar = new THREE.CylinderGeometry(0.11, 0.11, 0.14, 10);
+  collar.translate(0, 0.08, 0);
+  const shaft = new THREE.CylinderGeometry(0.075, 0.075, 0.72, 10);
+  shaft.translate(0, -0.3, 0);
+  const bitTop = new THREE.BoxGeometry(0.24, 0.1, 0.09);
+  bitTop.translate(0.14, -0.44, 0);
+  const bitBottom = new THREE.BoxGeometry(0.28, 0.12, 0.09);
+  bitBottom.translate(0.16, -0.6, 0);
+
+  const keyBodyGeo = normalizeAndMergeParts(
+    [
+      { geo: bow },
+      { geo: collar },
+      { geo: shaft },
+      { geo: bitTop },
+      { geo: bitBottom },
+    ],
+    track,
+  );
+
+  const keyHaloGeo = new THREE.TorusGeometry(0.76, 0.055, 8, 22);
+  const keyBeamGeo = new THREE.CylinderGeometry(0.18, 0.56, 7.5, 10, 1, true);
+  const gatePillarGeo = new THREE.CylinderGeometry(0.36, 0.48, 6.2, 10);
+  const gateArchGeo = new THREE.BoxGeometry(6.8, 0.9, 0.85);
+  const gateLockOrbGeo = new THREE.OctahedronGeometry(0.26, 0);
+  const gateBannerGeo = new THREE.PlaneGeometry(5.6, 1.5);
+
+  track.push(
+    keyHaloGeo,
+    keyBeamGeo,
+    gatePillarGeo,
+    gateArchGeo,
+    gateLockOrbGeo,
+    gateBannerGeo,
+  );
+
+  return {
+    keyBodyGeo,
+    keyHaloGeo,
+    keyBeamGeo,
+    gatePillarGeo,
+    gateArchGeo,
+    gateLockOrbGeo,
+    gateBannerGeo,
+  };
+}
+
+export function createStoryGateSignTexture(
+  title: string,
+  subtitle: string,
+): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = 640;
+  canvas.height = 192;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.fillStyle = '#141925';
+  ctx.fillRect(0, 0, 640, 192);
+
+  ctx.strokeStyle = '#fbbf24';
+  ctx.lineWidth = 10;
+  ctx.strokeRect(8, 8, 624, 176);
+
+  ctx.fillStyle = '#fde68a';
+  ctx.font = 'bold 28px system-ui, -apple-system, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(subtitle.toUpperCase(), 320, 56);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '900 48px system-ui, -apple-system, sans-serif';
+  ctx.fillText(title, 320, 122);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.anisotropy = 8;
+  tex.needsUpdate = true;
+  return tex;
+}
+

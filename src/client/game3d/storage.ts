@@ -1,6 +1,17 @@
 import { CropId } from './economy';
+import {
+  DEFAULT_DAILY_SPEED_PROFILE,
+  isValidDailySpeedProfileId,
+  type DailySpeedProfileId,
+} from '../../shared/speedProfile';
+import {
+  STORY_LEVELS,
+  createNewStorySeed,
+  getStoryLevelSpec,
+} from '../../shared/story/levels';
+import { createStoryCheckpointState } from '../../shared/story/keys';
 
-export const SAVE_SCHEMA_VERSION = 2;
+export const SAVE_SCHEMA_VERSION = 5;
 const IDB_NAME = 'mine-coaster-redstone-rails-db';
 const IDB_STORE = 'account';
 const IDB_KEY = 'player-profile-v2';
@@ -37,6 +48,31 @@ export interface PlayerUpgradesSave {
   waterBoatLevel: number;
 }
 
+export interface PlayerSettingsSave {
+  colorBlindAssist: boolean;
+  soundEnabled: boolean;
+  dailySpeedProfile: DailySpeedProfileId;
+}
+
+export interface TutorialClearsSave {
+  JUMP: number;
+  DUCK: number;
+  STEER: number;
+}
+
+export interface StoryProgressSave {
+  storySeed: string;
+  highestUnlockedLevel: number;
+  currentLevel: number;
+  collectedKeyIndices: number[];
+  checkpointDistanceMeters: number;
+  completedLevels: number[];
+  bestDistancePerLevel: Record<string, number>;
+  storyRestarts: number;
+  freeRideUnlocked: boolean;
+  introSeen: boolean;
+}
+
 export interface SaveAccountData {
   version: number;
   totalGold: number;
@@ -54,6 +90,9 @@ export interface SaveAccountData {
   farmPlots: FarmPlotSave[];
   farmUpgrades: FarmUpgradesSave;
   upgrades: PlayerUpgradesSave;
+  settings: PlayerSettingsSave;
+  tutorialClears: TutorialClearsSave;
+  story: StoryProgressSave;
   processedRunIds: string[];
   updatedAt: number;
 }
@@ -107,6 +146,28 @@ export function createDefaultSaveData(): SaveAccountData {
       magnetLevel: 1,
       boostLevel: 1,
       waterBoatLevel: 1,
+    },
+    settings: {
+      colorBlindAssist: false,
+      soundEnabled: true,
+      dailySpeedProfile: DEFAULT_DAILY_SPEED_PROFILE,
+    },
+    tutorialClears: {
+      JUMP: 0,
+      DUCK: 0,
+      STEER: 0,
+    },
+    story: {
+      storySeed: createNewStorySeed(),
+      highestUnlockedLevel: 1,
+      currentLevel: 0,
+      collectedKeyIndices: [],
+      checkpointDistanceMeters: 0,
+      completedLevels: [],
+      bestDistancePerLevel: {},
+      storyRestarts: 0,
+      freeRideUnlocked: false,
+      introSeen: false,
     },
     processedRunIds: [],
     updatedAt: Date.now(),
@@ -181,6 +242,53 @@ export function sanitizeSaveData(raw: unknown): SaveAccountData {
   const farmUpgRaw = (obj.farmUpgrades && typeof obj.farmUpgrades === 'object'
     ? obj.farmUpgrades
     : {}) as Record<string, unknown>;
+  const settingsRaw = (obj.settings && typeof obj.settings === 'object'
+    ? obj.settings
+    : {}) as Record<string, unknown>;
+  const clearsRaw = (obj.tutorialClears && typeof obj.tutorialClears === 'object'
+    ? obj.tutorialClears
+    : {}) as Record<string, unknown>;
+  const storyRaw = (obj.story && typeof obj.story === 'object'
+    ? obj.story
+    : {}) as Record<string, unknown>;
+
+  const storyCurrentLevel = clampedInt(storyRaw.currentLevel, 0, STORY_LEVELS.length - 1, 0);
+  const storyHighestUnlocked = clampedInt(
+    storyRaw.highestUnlockedLevel,
+    1,
+    STORY_LEVELS.length - 1,
+    1,
+  );
+  const checkpointBase = createStoryCheckpointState(
+    storyCurrentLevel,
+    Array.isArray(storyRaw.collectedKeyIndices)
+      ? storyRaw.collectedKeyIndices.filter((x): x is number => typeof x === 'number')
+      : [],
+  );
+  const storySpec = getStoryLevelSpec(storyCurrentLevel);
+  const rawCpDist = finiteNum(storyRaw.checkpointDistanceMeters, checkpointBase.checkpointDistanceMeters);
+  const checkpointDistanceMeters =
+    checkpointBase.collectedKeyIndices.length > 0
+      ? Math.max(checkpointBase.checkpointDistanceMeters, Math.min(storySpec.gateDistanceMeters, Math.max(0, Math.round(rawCpDist))))
+      : 0;
+  const completedLevels = Array.isArray(storyRaw.completedLevels)
+    ? Array.from(
+        new Set(
+          storyRaw.completedLevels.filter(
+            (x): x is number => typeof x === 'number' && Number.isInteger(x) && x >= 0 && x < STORY_LEVELS.length,
+          ),
+        ),
+      ).sort((a, b) => a - b)
+    : [];
+  const bestDistancePerLevel: Record<string, number> = {};
+  if (storyRaw.bestDistancePerLevel && typeof storyRaw.bestDistancePerLevel === 'object') {
+    for (const [k, v] of Object.entries(storyRaw.bestDistancePerLevel as Record<string, unknown>)) {
+      const lvlNum = Number(k);
+      if (Number.isInteger(lvlNum) && lvlNum >= 0 && lvlNum < STORY_LEVELS.length) {
+        bestDistancePerLevel[String(lvlNum)] = nonNegInt(v, 0);
+      }
+    }
+  }
 
   const processedRunIds = Array.isArray(obj.processedRunIds)
     ? obj.processedRunIds.filter((x): x is string => typeof x === 'string' && x.length > 0).slice(-40)
@@ -211,6 +319,33 @@ export function sanitizeSaveData(raw: unknown): SaveAccountData {
       magnetLevel: clampedInt(upgRaw.magnetLevel, 1, 5, 1),
       boostLevel: clampedInt(upgRaw.boostLevel, 1, 5, 1),
       waterBoatLevel: clampedInt(upgRaw.waterBoatLevel, 1, 5, 1),
+    },
+    settings: {
+      colorBlindAssist: settingsRaw.colorBlindAssist === true,
+      soundEnabled: settingsRaw.soundEnabled !== false,
+      dailySpeedProfile: isValidDailySpeedProfileId(settingsRaw.dailySpeedProfile)
+        ? settingsRaw.dailySpeedProfile
+        : DEFAULT_DAILY_SPEED_PROFILE,
+    },
+    tutorialClears: {
+      JUMP: clampedInt(clearsRaw.JUMP, 0, 999, 0),
+      DUCK: clampedInt(clearsRaw.DUCK, 0, 999, 0),
+      STEER: clampedInt(clearsRaw.STEER, 0, 999, 0),
+    },
+    story: {
+      storySeed:
+        typeof storyRaw.storySeed === 'string' && storyRaw.storySeed.trim().length > 0
+          ? storyRaw.storySeed.slice(0, 80)
+          : base.story.storySeed,
+      highestUnlockedLevel: storyHighestUnlocked,
+      currentLevel: storyCurrentLevel,
+      collectedKeyIndices: checkpointBase.collectedKeyIndices,
+      checkpointDistanceMeters,
+      completedLevels,
+      bestDistancePerLevel,
+      storyRestarts: nonNegInt(storyRaw.storyRestarts, 0),
+      freeRideUnlocked: storyRaw.freeRideUnlocked === true,
+      introSeen: storyRaw.introSeen === true,
     },
     processedRunIds,
     updatedAt: finiteNum(obj.updatedAt, Date.now()),

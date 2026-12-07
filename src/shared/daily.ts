@@ -1,3 +1,10 @@
+import {
+  DEFAULT_DAILY_SPEED_PROFILE,
+  getMaxAllowedDailyAvgSpeed,
+  isValidDailySpeedProfileId,
+  type DailySpeedProfileId,
+} from './speedProfile.ts';
+
 export type DailyMedal = 'none' | 'bronze' | 'silver' | 'gold';
 
 export interface DailyTargets {
@@ -30,6 +37,7 @@ export interface DailyRunTelemetry {
   runId: string;
   dateKey: string;
   seed: string;
+  speedProfile?: DailySpeedProfileId | string;
   distanceMeters: number;
   durationSec: number;
   goldCollected: number;
@@ -175,22 +183,59 @@ export function formatMedalLabel(medal: DailyMedal): string {
 export function validateAndScoreDailyRun(raw: DailyRunTelemetry): {
   valid: boolean;
   reason?: string;
+  speedProfile: DailySpeedProfileId;
   distanceMeters: number;
   score: number;
   medal: DailyMedal;
 } {
   if (!raw || typeof raw !== 'object') {
-    return { valid: false, reason: 'Missing telemetry.', distanceMeters: 0, score: 0, medal: 'none' };
+    return {
+      valid: false,
+      reason: 'Missing telemetry.',
+      speedProfile: DEFAULT_DAILY_SPEED_PROFILE,
+      distanceMeters: 0,
+      score: 0,
+      medal: 'none',
+    };
   }
+  const hasExplicitProfile = raw.speedProfile !== undefined;
+  if (hasExplicitProfile && !isValidDailySpeedProfileId(raw.speedProfile)) {
+    return {
+      valid: false,
+      reason: 'Unknown daily speed profile.',
+      speedProfile: DEFAULT_DAILY_SPEED_PROFILE,
+      distanceMeters: 0,
+      score: 0,
+      medal: 'none',
+    };
+  }
+  const speedProfile: DailySpeedProfileId = hasExplicitProfile
+    ? (raw.speedProfile as DailySpeedProfileId)
+    : DEFAULT_DAILY_SPEED_PROFILE;
+
   const distanceMeters = Number.isFinite(raw.distanceMeters) ? Math.max(0, Math.round(raw.distanceMeters)) : -1;
   const durationSec = Number.isFinite(raw.durationSec) ? Math.max(1, raw.durationSec) : -1;
   if (distanceMeters < 0 || durationSec < 0 || distanceMeters > 50000) {
-    return { valid: false, reason: 'Invalid distance or duration.', distanceMeters: 0, score: 0, medal: 'none' };
+    return {
+      valid: false,
+      reason: 'Invalid distance or duration.',
+      speedProfile,
+      distanceMeters: 0,
+      score: 0,
+      medal: 'none',
+    };
   }
-  // Max boosted ride speed is ~43 m/s; allow small tolerance for slope/frame deltas.
   const avgSpeed = distanceMeters / Math.max(2, durationSec);
-  if (distanceMeters > 80 && avgSpeed > 52) {
-    return { valid: false, reason: 'Run speed exceeded physical bounds.', distanceMeters: 0, score: 0, medal: 'none' };
+  const maxAllowedSpeed = getMaxAllowedDailyAvgSpeed(speedProfile);
+  if (distanceMeters > 80 && avgSpeed > maxAllowedSpeed) {
+    return {
+      valid: false,
+      reason: `Run speed exceeded ${speedProfile} profile bounds.`,
+      speedProfile,
+      distanceMeters: 0,
+      score: 0,
+      medal: 'none',
+    };
   }
 
   const maxGoldBound = Math.max(40, Math.ceil(distanceMeters * 2.6));
@@ -214,7 +259,7 @@ export function validateAndScoreDailyRun(raw: DailyRunTelemetry): {
     ),
   );
   const medal = computeDailyMedal(distanceMeters, score);
-  return { valid: true, distanceMeters, score, medal };
+  return { valid: true, speedProfile, distanceMeters, score, medal };
 }
 
 export function buildDailyCommentText(params: {
@@ -223,9 +268,11 @@ export function buildDailyCommentText(params: {
   score: number;
   medal: DailyMedal;
   streak: number;
+  speedProfile?: DailySpeedProfileId;
 }): string {
-  const { spec, distanceMeters, score, medal, streak } = params;
+  const { spec, distanceMeters, score, medal, streak, speedProfile } = params;
   const medalTag = medal === 'none' ? 'Finished' : formatMedalLabel(medal);
   const streakPart = streak > 1 ? ` · ${streak}-day streak` : streak === 1 ? ' · Day 1' : '';
-  return `**Redstone Rails · Daily #${spec.routeNumber}** (${spec.routeTitle})\n\n${medalTag} · **${distanceMeters.toLocaleString()} m** · **${score.toLocaleString()} pts**${streakPart}`;
+  const profileTag = speedProfile ? ` · ${speedProfile.toUpperCase()}` : '';
+  return `**Redstone Rails · Daily #${spec.routeNumber}** (${spec.routeTitle}${profileTag})\n\n${medalTag} · **${distanceMeters.toLocaleString()} m** · **${score.toLocaleString()} pts**${streakPart}`;
 }

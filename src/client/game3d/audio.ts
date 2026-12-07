@@ -540,6 +540,68 @@ export class AudioSystem {
     this.playTone(220, 150, 0.14, 'sawtooth', 0.14);
   }
 
+  public playTelegraphTick(action: 'JUMP' | 'DUCK' | 'STEER'): void {
+    if (action === 'JUMP') {
+      this.playTone(880, 1140, 0.075, 'triangle', 0.11);
+    } else if (action === 'DUCK') {
+      this.playTone(330, 220, 0.085, 'sine', 0.12);
+    } else {
+      this.playTone(523.25, 622.25, 0.08, 'triangle', 0.11);
+    }
+  }
+
+  public playHazardClear(action: 'JUMP' | 'DUCK' | 'STEER'): void {
+    const base = action === 'JUMP' ? 740 : action === 'DUCK' ? 493.88 : 587.33;
+    this.playTone(base, base * 1.18, 0.09, 'sine', 0.095);
+    this.playTone(base * 1.25, base * 1.45, 0.1, 'triangle', 0.07, 0.035);
+  }
+
+  public playStoryKeyPickup(): void {
+    const notes = [659.25, 880, 1174.66, 1567.98];
+    for (let i = 0; i < notes.length; i++) {
+      this.playTone(notes[i]!, notes[i]! * 1.02, 0.2, 'triangle', 0.22, i * 0.045);
+    }
+  }
+
+  public playLevelComplete(): void {
+    const chord = [523.25, 659.25, 783.99, 1046.5, 1318.51, 1567.98];
+    for (let i = 0; i < chord.length; i++) {
+      this.playTone(chord[i]!, chord[i]!, 0.34, 'triangle', 0.22, i * 0.06);
+    }
+  }
+
+  public playCountdownBeep(isGo: boolean): void {
+    if (isGo) {
+      this.playTone(880, 1174.66, 0.22, 'triangle', 0.22);
+    } else {
+      this.playTone(440, 440, 0.11, 'sine', 0.16);
+    }
+  }
+
+  public playFernGiggle(): void {
+    const notes = [784, 987.77, 1174.66];
+    for (let i = 0; i < notes.length; i++) {
+      this.playTone(notes[i]!, notes[i]! * 1.06, 0.11, 'sine', 0.15, i * 0.065);
+    }
+  }
+
+  public playBaronGrumble(): void {
+    this.playTone(135, 88, 0.24, 'sawtooth', 0.14);
+    this.playTone(108, 76, 0.28, 'triangle', 0.16, 0.16);
+  }
+
+  public playCageDrop(): void {
+    this.playTone(190, 58, 0.22, 'triangle', 0.24);
+    this.playNoise(0.24, 380, 1.1, 0.2);
+  }
+
+  public playCageUnlock(): void {
+    const chord = [587.33, 739.99, 880, 1174.66];
+    for (let i = 0; i < chord.length; i++) {
+      this.playTone(chord[i]!, chord[i]! * 1.02, 0.18, 'triangle', 0.18, i * 0.05);
+    }
+  }
+
   public updateRoll(
     dt: number,
     speedNorm: number,

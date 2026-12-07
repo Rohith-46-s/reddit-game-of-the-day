@@ -244,3 +244,36 @@ The Devvit create command encountered an invalid existing authentication token; 
   - Verified in Playwright: Home Base exploration, Build Mode toggle, 3D Farm Terrace open/scroll/close (`scrollHeight: 714`, `clientHeight: 659`, scrolled cleanly), Daily Run launch across biomes and Wonderla Flumes, Exit Ride -> Consolidated Daily Result Card -> `"Visit Homestead"` returning to `"home"` state (`audio.ambientBiome: "home"`), and clean `npm run type-check`, `npm run lint`, `npm test` (`10/10`), and `npm run build`.
   - Known limits: Physical mobile device QA and live Reddit Interactive Post playtesting (`devvit playtest`) remain unverified in this headless container.
 
+## Milestone M0 & M1 — Hazard Readability, Early Telegraphs & Speed Profiles
+
+- **M0 Baseline (`vitest.config.ts`, `src/client/game3d/rideFingerprint.test.ts`)**: Added Vitest 5 and locked deterministic 3,000 m procedural generation (`58` chunks, `95` obstacles per seed, unchanged `this.rng()` sequence).
+- **M1 Changes**:
+  - `src/shared/speedProfile.ts`, `src/shared/telegraph.ts`, `src/shared/daily.ts`, `src/shared/api.ts`, `src/server/routes/api.ts`: Implemented `story`, `chill`, `normal` (default), `fast` speed curves, `2.5 s` (`speed * 2.5` m) telegraph math helpers, per-profile Redis boards (`daily:lb:<date>:<profile>`), and per-profile speed validation (`(cap + boost) * 1.1`).
+  - `src/client/game3d/hazardLanguage.ts`, `trackGeometry.ts`, `endlessTrack.ts`: Mapped all 11 obstacle kinds to distinct JUMP (`#facc15` `▲`), DUCK (`#22d3ee` `▼`), and STEER (`#f97316` `◀`/`▶`) cues, raised `maxY = 4.2` on all 9 DUCK/STEER obstacles, added pooled track telegraph pads, emitted single nearest HUD prompt & clear events, and added explicit crash `failReason` copy.
+  - `src/client/game3d/storage.ts`, `expedition.ts`, `dailyClient.ts`, `audio.ts`, `ui.ts`, `game3d.css`, `core.ts`: Upgraded save schema to v3 (`settings`, `tutorialClears`), added `SETTINGS` panel, per-profile Daily Launch/Result UI, `>= 58 px` mobile ride buttons, audio telegraph/clear SFX, and wired `computeRideTargetSpeed` into `core.ts` (replacing `< 165 m` hints).
+- **Validation**: `npm test` (`10` `simulation.test.mjs` + `10` Vitest tests across `rideFingerprint.test.ts`, `m1ProfilesAndTelegraph.test.ts`, `hazardLanguage.test.ts`), `npm run type-check`, `npm run lint`, and `npm run build` all pass.
+- **Not verified**: No Playwright/Chromium browser visual check, no real mobile touch device, no live Reddit Redis playtest, and no `git` commit/branch creation (workspace lacks `.git`).
+
+## Milestone M2 — Story Data, Seeded Levels, Keys & Checkpoints
+
+- **Story Modules (`src/shared/story/levels.ts`, `src/shared/story/keys.ts`)**: Defined Levels 0–5 (`STORY_LEVELS`: Lv 0 `Mine Camp` `0` keys / `300 m` gate / speed cap `10`; Lv 1–5 `level + 4` keys spaced `500 m` apart with gate `100 m` past the final key and speed caps `13..17`), per-level seed derivation (`deriveStoryLevelSeed`), safe placement validation (`isKeyPlacementSafe`, `chooseSafeKeyLaneAndHeight`), and checkpoint state helpers (`recordKeyCheckpoint`, `getCheckpointResumeDistance`).
+- **Track, Terrain, Audio & State Integration (`src/client/game3d/storage.ts`, `expedition.ts`, `trackGeometry.ts`, `terrainChunks.ts`, `endlessTrack.ts`, `audio.ts`, `ui.ts`, `game3d.css`, `core.ts`)**:
+  - Upgraded save schema to v4 (`storyProgress`, `highestUnlockedLevel = 1` so Level 0 and Level 1 are playable locally).
+  - Added `startStoryLevel`, Level 0 straight 3-hurdle training course (`95 / 165 / 235 m`), Levels 1–5 seeded Story segment generator with `0` Y-branches and `±22 m` key / `±20 m` gate obstacle exclusion, forced single-biome terrain chunks, 3D Story Key + beacon meshes, Prison Gate Arch with lock orbs (`gateUnlockedOrbMat`/`gateLockedOrbMat`), and key/countdown/victory SFX.
+  - Added Story Key HUD (`#story-key-hud`), `#story-countdown` (`3-2-1-GO!`), Story Chapter Map (`STORY MODE` buttons), checkpoint crash respawn (retains loot & keys, clears `[dist-8, dist+42]` hurdles), and Level Complete / Missing Keys UI screens.
+- **Validation**: `npm test` (`10` `simulation.test.mjs` + `18` Vitest tests across `storyM2.test.ts`, `storyTrackM2.test.ts`, `rideFingerprint.test.ts`, `m1ProfilesAndTelegraph.test.ts`, `hazardLanguage.test.ts`), `npm run type-check`, `npm run lint`, and `npm run build` all pass cleanly.
+- **Not verified**: No Playwright/Chromium browser visual check, no real mobile touch device, no live Reddit Redis playtest, and no `git` commit/branch creation (workspace lacks `.git`). Stopped at M2 Gate pending review before M3.
+
+## Milestone M3 — Characters and Cutscenes
+
+- **New modules (`src/client/game3d/story/`)**:
+  - `characters.ts`: Procedural Three.js `FernFoxRig` (fox cub with forehead goggles, teal scarf, white-tipped tail), `RailBaronRig` (grumpy grey badger in stovepipe hat with swinging brass lantern), and `PrisonCageRig` (hinged front door, lock orbs, flying gold keys), all supporting `idle`, `walk`, `happy`, `scared`, and `sad` poses.
+  - `storyText.ts`: Central `STORY_SCRIPT` module for 5-beat Intro captions, Gate Rescue & Level 2–5 epilogues, Credits copy, and Fern HUD speech bubble helpers (`getKeyPickupLine`, `getMenuFernLine`).
+  - `cutscene.ts`: Pure step builders (`buildIntroCutsceneBeats` ~22 s 5-beat intro, `buildGateCutsceneBeats` ~8.2 s gate rescue) + `StoryCutsceneRunner` handling damped camera transitions, flying key lock-in, cage opening, character poses, and instant `skip()` cleanup.
+- **Save, Audio, UI & Core wiring (`storage.ts`, `expedition.ts`, `character.ts`, `audio.ts`, `ui.ts`, `game3d.css`, `core.ts`)**:
+  - Save schema bumped to v5 (`story.introSeen` boolean, migrating v1–v4 saves safely). First Story launch plays Intro once then enters Level 0; returning players launch straight into play with `Replay Story Intro` available in Story Chapter Map and Settings.
+  - Added `#story-cutscene-overlay` (top bar with `Skip` + `Esc`/`Space` shortcut, large mobile-readable bottom caption), `#fern-speech-bubble` (`3 s` HUD bubble on key pickups & Story Map / Homestead return), Boy cutscene mood poses (`wave`, `worried`, `hug`, `cheer`), Level 5 credits box, and procedural cutscene SFX cues (`playFernGiggle`, `playBaronGrumble`, `playCageDrop`, `playCageUnlock`).
+- **Validation**: `npm test` (`10` `simulation.test.mjs` + `22` Vitest tests including `storyM3.test.ts`), `npm run type-check`, `npm run lint`, and `npm run build` pass cleanly; Daily/Free Ride 3,000 m golden track unchanged.
+- **Not verified**: No Playwright/Chromium browser visual check, no real mobile touch device, no live Reddit Redis playtest, and no `git` commit/branch creation (workspace lacks `.git`). Stopped at M3 Gate pending review before M4.
+
+
