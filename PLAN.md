@@ -156,4 +156,12 @@
 - [x] **Verification**: Added `storyM3.test.ts` and ran `npm test`, `npm run type-check`, `npm run lint`, and `npm run build` clean; Daily/Free Ride 3,000 m golden track fingerprint unchanged.
 - **Known limits**: No `.git` repository present (branch `story-mode` not created), and no Playwright/Chromium, real mobile touch device, or live Reddit Redis playtest verification performed in this container. Waiting at M3 gate before starting M4 (server story progress & validation).
 
+## Current milestone — V1: Ride Visibility
+
+- [x] Replaced solid tunnel, crystal-cave and water-tunnel roof shells with open arch ribs at no more than 11 m spacing; retained side posts and lanterns.
+- [x] Added the ride visibility floor for ambient/sun light, fog, vignette and exposure; raised the ride headlamp to 2.0 outside tunnels and 3.4 inside, 7 m ahead, with a 30 m range. The second existing point light follows the rider as a cool rim fill, preserving the two-point-light cap.
+- [x] Made hazard surfaces adapt to biome fog luminance, kept action-colored emissive cues, added a bright top stripe, and changed key/gate rings to additive glow geometry.
+- [x] Added floor, contrast and tunnel-shell regression tests. `npm run type-check`, `npm run lint`, `npm test`, and `npm run build` pass on this branch.
+- **Known limits**: No Playwright/Puppeteer/Chromium is installed, so before/after ride screenshots and the pixel check were not performed. Visual readability, 60 m ring visibility, and physical-device behavior remain unverified. Continue at the V1 gate before V2.
+
 

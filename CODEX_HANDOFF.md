@@ -276,4 +276,12 @@ The Devvit create command encountered an invalid existing authentication token; 
 - **Validation**: `npm test` (`10` `simulation.test.mjs` + `22` Vitest tests including `storyM3.test.ts`), `npm run type-check`, `npm run lint`, and `npm run build` pass cleanly; Daily/Free Ride 3,000 m golden track unchanged.
 - **Not verified**: No Playwright/Chromium browser visual check, no real mobile touch device, no live Reddit Redis playtest, and no `git` commit/branch creation (workspace lacks `.git`). Stopped at M3 Gate pending review before M4.
 
+## Latest milestone — V1 Ride Visibility
+
+- Created the local `final-polish` branch and replaced the solid tunnel roof shell with open arch ribs at up to 11 m spacing. Kept side posts and lanterns.
+- Applied `applyRideVisibilityFloor` after ride atmosphere blending. Riding enforces hemisphere intensity `≥0.95`, sun intensity `≥1.3`, fog density `≤0.0045`, vignette `≤0.16`, tone-mapping exposure `≥1.15`, and a headlamp at `7 m` ahead with a `30 m` range (`2.0` outside tunnels, `3.4` inside). The second existing point light serves as cool rim fill on the cart and rider.
+- Hazard colors now adapt between dark and light action-tinted variants to keep at least `3:1` contrast with each biome fog; emissive cues and top stripes remain visible. Story keys and gate locks use additive rings.
+- Added `rideVisibility.test.ts` for the floor, biome contrast and tunnel geometry. Gate verification passed: `10/10` Node tests, `31/31` Vitest tests, type-check, lint and build; the focused fingerprint/visibility run passed `8/8`. V1 was ready for its local milestone commit after this verification.
+- Browser availability check found no Playwright, Puppeteer or Chromium executable. No before/after screenshots or pixel check were captured; no live Reddit, mobile-device or physical-device playtest was done.
+
 

@@ -16,9 +16,11 @@ import {
   BlendedAtmosphereState,
   FrameBudgetMonitor,
   QUALITY_PRESETS,
+  RIDE_VISIBILITY_FLOOR,
   QualityPreset,
   QualityTier,
   createBlendedAtmosphereState,
+  applyRideVisibilityFloor,
   dampAtmosphereWeighted,
   resolveInitialQualityTier,
   saveQualityTierPreference,
@@ -1973,7 +1975,7 @@ export class Game3D {
     this.scene.add(this.dirLight.target);
 
     // Strictly cap active dynamic PointLights at 2: hero headlamp + nearest pooled lantern/crystal accent
-    this.heroTorchLight = new THREE.PointLight(0xffbe66, 0, 24, 1.8);
+    this.heroTorchLight = new THREE.PointLight(0xffbe66, 0, RIDE_VISIBILITY_FLOOR.headlampRange, 1.8);
     this.accentPoolLight = new THREE.PointLight(0xffae4e, 0, 16, 1.8);
     this.scene.add(this.heroTorchLight, this.accentPoolLight);
   }
@@ -2020,13 +2022,29 @@ export class Game3D {
     if (inRide) {
       this.environment.getLocoHeadlampWorldPos(_headlampWorld);
       this.environment.cartGroup.getWorldDirection(_backwardDir);
-      this.heroTorchLight.position.copy(_headlampWorld).addScaledVector(_backwardDir, 2.2);
-      const targetHeroIntensity = tunnelFactor > 0.2 ? 3.4 : 0.75;
+      this.heroTorchLight.position
+        .copy(_headlampWorld)
+        .addScaledVector(_backwardDir, RIDE_VISIBILITY_FLOOR.headlampAheadMeters);
+      const targetHeroIntensity =
+        tunnelFactor > 0.2
+          ? RIDE_VISIBILITY_FLOOR.headlampInsideTunnel
+          : RIDE_VISIBILITY_FLOOR.headlampOutsideTunnel;
       this.heroTorchLight.intensity = THREE.MathUtils.lerp(this.heroTorchLight.intensity, targetHeroIntensity, alpha);
     } else {
       this.character.getHeadlampWorldPos(_headlampWorld);
       this.heroTorchLight.position.copy(_headlampWorld);
       this.heroTorchLight.intensity = THREE.MathUtils.lerp(this.heroTorchLight.intensity, 0.85, alpha);
+    }
+
+    if (inRide) {
+      this.accentPoolLight.position
+        .copy(focusPos)
+        .addScaledVector(_backwardDir, -2.4);
+      this.accentPoolLight.position.y += 2.1;
+      this.accentPoolLight.color.setHex(0x9deaff);
+      this.accentPoolLight.distance = 15;
+      this.accentPoolLight.intensity = THREE.MathUtils.lerp(this.accentPoolLight.intensity, 0.7, alpha);
+      return;
     }
 
     const envAnchor = this.environment.getNearestAccentLight(focusPos);
@@ -2708,6 +2726,17 @@ export class Game3D {
       inRideState ? waterFactor : 0,
       dt,
     );
+
+    if (inRideState) {
+      this.atmosphereState = applyRideVisibilityFloor(this.atmosphereState);
+      this.endlessTrack.setHazardContrastFog(this.atmosphereState.fogColor);
+      this.renderer.toneMappingExposure = Math.max(
+        this.renderer.toneMappingExposure,
+        RIDE_VISIBILITY_FLOOR.minToneMappingExposure,
+      );
+    } else {
+      this.renderer.toneMappingExposure = 1.08;
+    }
 
     this.ambientLight.color.copy(this.atmosphereState.hemiSky);
     this.ambientLight.groundColor.copy(this.atmosphereState.hemiGround);

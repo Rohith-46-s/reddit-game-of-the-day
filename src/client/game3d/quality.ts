@@ -292,6 +292,29 @@ export interface BlendedAtmosphereState {
   iblProfile: IblProfileKey;
 }
 
+export const RIDE_VISIBILITY_FLOOR = {
+  minHemisphereIntensity: 0.95,
+  minSunIntensity: 1.3,
+  maxFogDensity: 0.0045,
+  maxVignetteStrength: 0.16,
+  minToneMappingExposure: 1.15,
+  headlampOutsideTunnel: 2.0,
+  headlampInsideTunnel: 3.4,
+  headlampRange: 30,
+  headlampAheadMeters: 7,
+} as const;
+
+/** Returns a ride-safe copy while preserving the active biome's colour palette. */
+export function applyRideVisibilityFloor(state: BlendedAtmosphereState): BlendedAtmosphereState {
+  return {
+    ...state,
+    hemiIntensity: Math.max(state.hemiIntensity, RIDE_VISIBILITY_FLOOR.minHemisphereIntensity),
+    sunIntensity: Math.max(state.sunIntensity, RIDE_VISIBILITY_FLOOR.minSunIntensity),
+    fogDensity: Math.min(state.fogDensity, RIDE_VISIBILITY_FLOOR.maxFogDensity),
+    vignetteStrength: Math.min(state.vignetteStrength, RIDE_VISIBILITY_FLOOR.maxVignetteStrength),
+  };
+}
+
 export function createBlendedAtmosphereState(): BlendedAtmosphereState {
   return {
     sunColor: new THREE.Color(BIOME_ATMOSPHERE.meadow.sunColor),

@@ -15,6 +15,7 @@ import { RideCollectibleKind } from './expedition';
 import type { AccentLightAnchor } from './environment';
 import { type PbrTextureBank, enhanceWindSwayMaterial } from './textures';
 import {
+  getContrastingHazardColor,
   HAZARD_ACTION_STYLES,
   HazardAction,
   formatHazardCrashReason,
@@ -315,13 +316,16 @@ export class EndlessTrackManager {
     gateSignTex: THREE.CanvasTexture | null;
     gateSignMat: THREE.MeshStandardMaterial | null;
     gateLockOrbs: THREE.Mesh[];
+    gateLockRings: THREE.Mesh[];
   } | null = null;
   private readonly storyKeys: StoryKeyEntity[] = [];
   private readonly storyKeyMat: THREE.MeshStandardMaterial;
-  private readonly storyKeyHaloMat: THREE.MeshStandardMaterial;
+  private readonly storyKeyHaloMat: THREE.MeshBasicMaterial;
   private readonly storyKeyBeamMat: THREE.MeshBasicMaterial;
   private readonly gateLockedOrbMat: THREE.MeshStandardMaterial;
   private readonly gateUnlockedOrbMat: THREE.MeshStandardMaterial;
+  private readonly gateLockedRingMat: THREE.MeshBasicMaterial;
+  private readonly gateUnlockedRingMat: THREE.MeshBasicMaterial;
 
   private readonly railMat: THREE.MeshStandardMaterial;
   private readonly ballastMat: THREE.MeshStandardMaterial;
@@ -843,11 +847,12 @@ export class EndlessTrackManager {
       metalness: 0.88,
       roughness: 0.14,
     });
-    this.storyKeyHaloMat = new THREE.MeshStandardMaterial({
+    this.storyKeyHaloMat = new THREE.MeshBasicMaterial({
       color: 0x6bf7ff,
-      emissive: 0x22d3ee,
-      emissiveIntensity: 1.2,
-      roughness: 0.18,
+      transparent: true,
+      opacity: 0.9,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
     });
     this.storyKeyBeamMat = new THREE.MeshBasicMaterial({
       color: 0xfde047,
@@ -868,12 +873,28 @@ export class EndlessTrackManager {
       emissiveIntensity: 1.5,
       roughness: 0.2,
     });
+    this.gateLockedRingMat = new THREE.MeshBasicMaterial({
+      color: 0xff5c68,
+      transparent: true,
+      opacity: 0.88,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.gateUnlockedRingMat = new THREE.MeshBasicMaterial({
+      color: 0x79ff9a,
+      transparent: true,
+      opacity: 0.88,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
     this.sharedMats.push(
       this.storyKeyMat,
       this.storyKeyHaloMat,
       this.storyKeyBeamMat,
       this.gateLockedOrbMat,
       this.gateUnlockedOrbMat,
+      this.gateLockedRingMat,
+      this.gateUnlockedRingMat,
     );
 
     const mkLabelMat = (action: HazardAction): THREE.MeshBasicMaterial => {
@@ -1161,6 +1182,7 @@ export class EndlessTrackManager {
       gateSignTex: null,
       gateSignMat: null,
       gateLockOrbs: [],
+      gateLockRings: [],
     };
     this.currentSeed = deriveStoryLevelSeed(storySeed, spec.level);
     this.rng = createSeededRng(hashSeedString(this.currentSeed));
@@ -1779,11 +1801,11 @@ export class EndlessTrackManager {
 
     // 2. Instanced Biome Scenery (Tunnel shells, crystal clusters, forest trees, trackside arches)
     if (isTunnel) {
-      const archSteps = 6;
-      const shellTransforms: Array<{ pos: [number, number, number]; quat: THREE.Quaternion }> = [];
+      const archSteps = Math.max(1, Math.ceil(chunk.length / 11));
+      const ribTransforms: Array<{ pos: [number, number, number]; quat: THREE.Quaternion }> = [];
       const postTransforms: Array<{ pos: [number, number, number] }> = [];
       const lanternTransforms: Array<{ pos: [number, number, number] }> = [];
-      const shellOffsetQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(Math.PI / 2, 0, 0));
+      const tunnelForward = new THREE.Vector3(0, 0, 1);
       const archQuat = new THREE.Quaternion();
       const archEuler = new THREE.Euler();
       const localOffset = new THREE.Vector3();
@@ -1797,11 +1819,9 @@ export class EndlessTrackManager {
 
         archEuler.set(pitch, yaw, 0);
         archQuat.setFromEuler(archEuler);
-        localOffset.set(0, 1.1, 0).applyQuaternion(archQuat).add(_p);
-        shellTransforms.push({
-          pos: [localOffset.x, localOffset.y, localOffset.z],
-          quat: archQuat.clone().multiply(shellOffsetQuat),
-        });
+        localOffset.set(0, 0.25, 0).applyQuaternion(archQuat).add(_p);
+        const ribQuat = new THREE.Quaternion().setFromUnitVectors(tunnelForward, _t);
+        ribTransforms.push({ pos: [localOffset.x, localOffset.y, localOffset.z], quat: ribQuat });
 
         if (i % 2 === 0) {
           for (const side of [-1, 1]) {
@@ -1826,9 +1846,10 @@ export class EndlessTrackManager {
         }
       }
 
-      const shellGeo = new THREE.CylinderGeometry(5.6, 5.8, chunk.length / archSteps + 1.8, 10, 1, true, -Math.PI * 0.1, Math.PI * 1.2);
+      const openRibGeo = new THREE.TorusGeometry(3.8, 0.12, 6, 20, Math.PI);
       const lMat = isWater ? this.crystalCyanMat : biome === 'crystal-cave' ? this.crystalEmeraldMat : this.lanternMat;
-      this.addChunkInstanced(chunk, shellGeo, this.stoneMat, shellTransforms);
+      const ribMesh = this.addChunkInstanced(chunk, openRibGeo, this.stoneMat, ribTransforms);
+      if (ribMesh) ribMesh.name = 'open-tunnel-arch-ribs';
       this.addChunkInstanced(chunk, new THREE.BoxGeometry(0.55, 6.2, 0.55), this.woodMat, postTransforms);
       this.addChunkInstanced(chunk, new THREE.SphereGeometry(0.28, 8, 6), lMat, lanternTransforms, false, false);
     }
@@ -2425,6 +2446,7 @@ export class EndlessTrackManager {
     gateGroup.add(leftPillar, rightPillar, archBeam, banner, bannerBack);
 
     cfg.gateLockOrbs = [];
+    cfg.gateLockRings = [];
     const orbCount = Math.max(1, spec.keysRequired);
     for (let i = 0; i < orbCount; i++) {
       const span = orbCount === 1 ? 0 : (i / (orbCount - 1) - 0.5) * 4.4;
@@ -2436,6 +2458,13 @@ export class EndlessTrackManager {
       orb.position.set(span, 4.75, 0);
       gateGroup.add(orb);
       cfg.gateLockOrbs.push(orb);
+      const ring = new THREE.Mesh(
+        this.storyGeos.gateLockRingGeo,
+        unlocked ? this.gateUnlockedRingMat : this.gateLockedRingMat,
+      );
+      ring.position.set(span, 4.75, 0.22);
+      gateGroup.add(ring);
+      cfg.gateLockRings.push(ring);
     }
 
     chunk.group.add(gateGroup);
@@ -2454,6 +2483,8 @@ export class EndlessTrackManager {
       const orb = cfg.gateLockOrbs[i]!;
       const unlocked = cfg.spec.keysRequired === 0 || cfg.collectedKeySet.has(i);
       orb.material = unlocked ? this.gateUnlockedOrbMat : this.gateLockedOrbMat;
+      const ring = cfg.gateLockRings[i];
+      if (ring) ring.material = unlocked ? this.gateUnlockedRingMat : this.gateLockedRingMat;
     }
   }
 
@@ -2534,7 +2565,7 @@ export class EndlessTrackManager {
     });
   }
 
-  private resolveHurdleMaterial(key: HurdleMaterialKey): THREE.Material {
+  private resolveHurdleMaterial(key: HurdleMaterialKey, action: HazardAction): THREE.Material {
     switch (key) {
       case 'wood':
         return this.woodMat;
@@ -2551,9 +2582,8 @@ export class EndlessTrackManager {
       case 'rail':
         return this.railMat;
       case 'hazardRed':
-        return this.hazardRedMat;
       case 'hazardAmber':
-        return this.hazardAmberMat;
+        return this.getCueMaterial(action);
       case 'hazardJump':
         return this.jumpCueMat;
       case 'hazardDuck':
@@ -2575,6 +2605,13 @@ export class EndlessTrackManager {
     if (action === 'JUMP') return this.jumpCueMat;
     if (action === 'DUCK') return this.duckCueMat;
     return this.steerCueMat;
+  }
+
+  public setHazardContrastFog(fogColor: THREE.Color): void {
+    const fogHex = fogColor.getHex();
+    for (const action of ['JUMP', 'DUCK', 'STEER'] as const) {
+      this.getCueMaterial(action).color.setHex(getContrastingHazardColor(action, fogHex));
+    }
   }
 
   private spawnObstacle(
@@ -2679,7 +2716,7 @@ export class EndlessTrackManager {
 
     const kit = this.hurdleKits[kind];
     for (const part of kit) {
-      const m = new THREE.Mesh(part.geo, this.resolveHurdleMaterial(part.matKey));
+      const m = new THREE.Mesh(part.geo, this.resolveHurdleMaterial(part.matKey, getHazardSpec(kind).action));
       m.castShadow = part.castShadow;
       m.receiveShadow = true;
       mesh.add(m);
@@ -2690,6 +2727,13 @@ export class EndlessTrackManager {
     const cueHolder = new THREE.Group();
     cueHolder.rotation.y = Math.PI;
     const cueMat = this.getCueMaterial(spec.action);
+    const stripeGeo = new THREE.BoxGeometry(Math.min(halfWidth * 2, 3.1), 0.1, 0.14);
+    chunk.ownedGeos.push(stripeGeo);
+    const stripe = new THREE.Mesh(stripeGeo, cueMat);
+    stripe.position.set(0, Math.max(0.15, maxY - 0.08), 0.58);
+    stripe.castShadow = false;
+    stripe.receiveShadow = false;
+    mesh.add(stripe);
 
     let labelMesh: THREE.Mesh | undefined;
     if (spec.action === 'JUMP') {
