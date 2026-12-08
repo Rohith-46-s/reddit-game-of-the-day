@@ -287,9 +287,13 @@ The Devvit create command encountered an invalid existing authentication token; 
 
 
 
-## V2 — Story-only flow (current work)
+## Latest milestone — Daily Challenge, V2 Story, mobile swipe and startup handoff
 
-- V2 reworks the splash and active client navigation around rescuing Fern, with an intro on each open, a single current-level card, server-backed Farm and Feed, story-only pause controls, five settings and a v6 save migration for `autoEat`. Level completion shows time, keys and coins; the final level includes credits and a server restart action for a new Level 0 story. Reddit post/menu copy uses the rescue story.
-- Daily client launch/result/profile UI was removed from the active UI and core flow. Daily server routes, post data contract, tests and story server validation remain untouched; `dailySpeedProfile` stays in save normalization for backward compatibility. `dailyClient.ts` is currently unreferenced by client code.
-- **Validation:** `npm run type-check`, `npm run lint`, `npm test` (10 Node + 35 Vitest), and `npm run build` pass. Browser interaction remains unverified.
-- **Known limits:** browser automation and Chromium are unavailable, so the V2 story flow has not been visually or interactively verified. No screenshot, physical-device or Reddit playtest coverage is claimed. Preserve pre-existing untracked `.kilo/` and `reference_image/` directories.
+- V2 reworks the client around the current-level story card, while keeping today’s shared daily challenge visible with route/date and streak/best stats. The Fern intro runs on each open; Farm and Feed uses server routes; pause controls remain story-safe; settings have five options and v6 adds `autoEat`. Level completion shows time, keys and coins; the final level includes credits and a server restart action for a new Level 0 story. Reddit post/menu copy uses the rescue story.
+- Daily challenge launch and result/leaderboard flows are active again through `DailyClient`; daily server routes and validation were not changed. Run results indicate whether the returned score was server validated or local fallback.
+- During rides, vertical and horizontal touch gestures are kept out of camera control after handling gameplay input; mouse camera drag is unchanged. This addresses the reported phone camera drift after jump/duck swipes.
+- **Validation:** `npm run type-check`, `npm run lint`, `npm test` (10 Node + 36 Vitest), and `npm run build` pass.
+- **Devvit playtest:** uploaded privately as `mine-coaster` v0.0.4.2 and installed for playtesting in `r/mine_coaster_dev`. URL: `https://www.reddit.com/r/mine_coaster_dev/?playtest=mine-coaster`. The playtest install is ready at v0.0.4.2. The user reports the game works on phone; the mobile camera fix was not independently reproduced on a device in this run.
+- Play/Continue now shows a disabled loading spinner. The expanded client keeps a startup loading overlay up during save/story hydration and dismisses it as the first Story intro beat appears, so the loading layer cannot overlap the cinematic UI. Startup errors show a refresh message.
+- **Validation this update:** type-check, lint, 10 Node + 36 Vitest tests, and production build pass. Uploaded privately and updated playtest install to v0.0.4.2.
+- **Hackathon gap:** a public demo post is still required; the observed `r/mine_coaster_dev` community is private. The Devpost submission itself has not been entered. No app publishing submission has been made. Preserve pre-existing untracked `.kilo/` and `reference_image/` directories.

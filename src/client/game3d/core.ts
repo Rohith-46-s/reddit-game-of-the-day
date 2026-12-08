@@ -4,6 +4,7 @@ import { ThirdPersonCamera } from './camera';
 import { Environment } from './environment';
 import { InteractionSystem } from './interaction';
 import { ExpeditionController, ExpeditionSummary } from './expedition';
+import { DailyClient } from './dailyClient';
 import { UI, PanelType } from './ui';
 import { AudioDiagnostics, AudioSystem } from './audio';
 import { BiomeKind, EndlessCollisionEvent, EndlessTrackManager } from './endlessTrack';
@@ -170,6 +171,7 @@ export class Game3D {
   private ui!: UI;
   private readonly expedition = new ExpeditionController();
   private readonly storyClient = new StoryClient();
+  private readonly dailyClient = new DailyClient();
   private storyFarmState: StoryFarmStateResponse | null = null;
   private farmRefreshClock = 0;
   private autoEatUsedForHunger = false;
@@ -273,6 +275,16 @@ export class Game3D {
   }
 
   private showError(message: string): void {
+    const loading = document.getElementById('startup-loading');
+    const loadingTitle = loading?.querySelector<HTMLElement>('.startup-loading-title');
+    const loadingCopy = loading?.querySelector<HTMLElement>('.startup-loading-copy');
+    const loadingSpinner = loading?.querySelector<HTMLElement>('.startup-loading-spinner');
+    if (loading && loadingTitle && loadingCopy) {
+      loadingTitle.textContent = 'The mine could not open';
+      loadingCopy.textContent = 'Refresh this post to try again.';
+      if (loadingSpinner) loadingSpinner.hidden = true;
+      return;
+    }
     const status = document.getElementById('hud-status');
     if (status) {
       status.textContent = 'ERROR: ' + message;
@@ -393,6 +405,9 @@ export class Game3D {
       if (this.disposed) return;
       this.syncAccountState(acc);
       return this.beginStorySession();
+    }).catch((error: unknown) => {
+      console.error('Could not prepare the Story intro:', error);
+      this.showError(error instanceof Error ? error.message : String(error));
     });
 
     this.setupLights();
@@ -625,6 +640,12 @@ export class Game3D {
 
   private openStoryLevelCard(): void { this.ui.openPanel('story'); }
 
+  private async openDailyChallenge(): Promise<void> {
+    const profile = this.expedition.account.settings.dailySpeedProfile;
+    const overview = await this.dailyClient.refreshOverview(profile);
+    if (!this.disposed) this.ui.showDailyChallengeCard(overview, () => this.startEndlessRide());
+  }
+
   private async beginStorySession(): Promise<void> {
     const serverStory = await this.storyClient.fetchServerProgress();
     if (this.disposed) return;
@@ -634,6 +655,7 @@ export class Game3D {
     }
     await this.refreshStoryFarm();
     if (this.disposed) return;
+    void this.dailyClient.refreshOverview(this.expedition.account.settings.dailySpeedProfile);
     this.playStoryIntroCutscene(() => this.openStoryLevelCard());
   }
 
@@ -694,6 +716,7 @@ export class Game3D {
     this.audio.setMuted(!account.settings.soundEnabled);
     this.ui.setMutedIcon(!account.settings.soundEnabled);
     this.endlessTrack.setColorBlindAssist(account.settings.colorBlindAssist);
+    if (this.dailyClient.getSpeedProfile() !== account.settings.dailySpeedProfile) this.dailyClient.setSpeedProfile(account.settings.dailySpeedProfile);
   }
 
   private syncAccountState(account: SaveAccountData): void {
@@ -755,7 +778,7 @@ export class Game3D {
       },
       onOpenSettings: () => this.ui.openPanel('settings'),
     });
-    this.ui.setStoryCallbacks({ onPlayLevel: (level, resume) => this.startStoryRide(level, resume) });
+    this.ui.setStoryCallbacks({ onPlayLevel: (level, resume) => this.startStoryRide(level, resume), onOpenDaily: () => { void this.openDailyChallenge(); } });
     this.ui.setSettingsCallbacks({
       onUpdateSettings: (patch) => { this.expedition.updateSettings(patch); this.applySettingsSideEffects(this.expedition.account); void this.refreshStoryFarm(); },
       onSetQuality: (tier) => this.applyQualityTier(tier),
@@ -1049,6 +1072,7 @@ export class Game3D {
   private switchToHomeMode(): void {
     this.ui.closePanel();
     this.ui.closePlayMenu();
+    this.ui.closeDailyChallengeCard();
     this.ui.closeBuildDock();
     this.movingBuildingId = null;
     this.village.setBuildMode(false);
@@ -1122,6 +1146,99 @@ export class Game3D {
   }
 
 
+  public startEndlessRide(): void {
+    if (
+      this.expedition.state === 'riding' ||
+      this.expedition.state === 'paused' ||
+      this.expedition.state === 'crashing' ||
+      this.expedition.state === 'cutscene'
+    ) {
+      return;
+    }
+    this.audio.unlock();
+    this.ui.closePanel();
+    this.ui.closePlayMenu();
+    this.ui.closeDailyChallengeCard();
+    this.ui.closeBuildDock();
+    this.ui.hideCompletion();
+    this.ui.hideCutsceneOverlay();
+    this.ui.hideFernSpeech();
+    this.character.setCutsceneMood('none');
+    this.village.setBuildMode(false);
+    document.body.classList.remove('in-build', 'in-farm', 'boosting');
+
+    if (!this.expedition.startNewExpedition()) return;
+
+    const activeProfile = this.expedition.account.settings.dailySpeedProfile;
+    const profileSpec = SPEED_PROFILES[activeProfile];
+    this.rideDistance = 0;
+    this.currentRideSpeed = profileSpec.startSpeed * 0.78;
+    this.rideLateral = 0;
+    this.rideBank = 0;
+    this.rideJumpHeight = 0;
+    this.rideJumpVel = 0;
+    this.rideJumpBuffer = 0;
+    this.rideDuck = 0;
+    this.rideDuckLatch = 0;
+    this.activeBranchSide = 0;
+    this.branchLocked = false;
+    this.wasBoosting = false;
+    this.wasInTunnel = false;
+    this.wasInWater = false;
+    this.currentBiome = 'meadow';
+    this.crashTimer = 0;
+    this.ui.setHazardPrompt(null);
+
+    const dailySpec = this.dailyClient.getOverview().spec;
+    this.endlessTrack.startNewExpedition(dailySpec.seed);
+    this.audio.resetRideAccumulators();
+    this.terrainCorridor.reset();
+    const seedNum = this.endlessTrack.getSeedNum();
+    this.terrainCorridor.syncChunks(this.endlessTrack.chunks, seedNum, 0);
+    this.currentMacroBiome = 'meadow';
+    this.currentBiomeWeights = evaluateBiomeWeightsAtDistance(0, seedNum);
+    this.setWorldMode('launching');
+    this.environment.setWaterBoatMode(false);
+
+    // Seat character flush into minecart body pivot and align along initial -Z heading
+    this.environment.train.cartBodyPivot.attach(this.character.group);
+    this.character.group.position.set(0, 1.78, -0.14);
+    this.character.group.rotation.set(0, Math.PI, 0);
+    this.character.setBoarding(false, 1);
+    this.character.setRiding(true);
+    this.thirdPersonCamera.setRiding(true);
+
+    const sample0 = this.endlessTrack.sampleAtDistance(0, 0);
+    const loco0 = this.endlessTrack.sampleAtDistance(4.35, 0);
+    this.environment.placeTrainTransform(
+      sample0.pos,
+      sample0.tangent,
+      sample0.right,
+      loco0.pos,
+      loco0.tangent,
+      loco0.right,
+      0,
+      0,
+      0,
+      false,
+      0,
+    );
+    this.character.setFacing(sample0.tangent);
+    this.thirdPersonCamera.alignBehind(sample0.tangent);
+
+    this.audio.playBoost();
+    this.thirdPersonCamera.addShake(0.16);
+    this.storyCountdownTimer = 0;
+    this.storyGoBannerTimer = 0;
+    this.ui.setStoryCountdown(null);
+    this.ui.setStoryKeyHud(null);
+    this.ui.syncCentralPlayButton('pause');
+    this.ui.setLocation(`Daily #${dailySpec.routeNumber} · ${profileSpec.label} · Emerald Meadow`);
+    this.ui.setRideContextHint(null);
+    this.ui.setStatus('');
+    document.body.classList.add('on-cart');
+  }
+
   public startStoryRide(level: number, resumeFromCheckpoint = false): void {
     if (
       this.expedition.state === 'riding' ||
@@ -1134,6 +1251,7 @@ export class Game3D {
     this.audio.unlock();
     this.ui.closePanel();
     this.ui.closePlayMenu();
+    this.ui.closeDailyChallengeCard();
     this.ui.closeBuildDock();
     this.ui.hideCompletion();
     this.ui.hideCutsceneOverlay();
@@ -1427,6 +1545,7 @@ export class Game3D {
       },
       {
         onBeatStart: (beat, idx, total) => {
+          document.getElementById('startup-loading')?.classList.add('is-hidden');
           this.ui.showCutsceneOverlay(
             beat.speaker,
             beat.caption,
@@ -1627,13 +1746,73 @@ export class Game3D {
     this.showResultsScreen(summary);
   }
 
-  private showResultsScreen(_summary: ExpeditionSummary): void {
+  private showResultsScreen(summary: ExpeditionSummary): void {
     this.wasBoosting = false;
     this.wasInWater = false;
+    this.storyCountdownTimer = 0;
+    this.storyGoBannerTimer = 0;
+    this.ui.setStoryCountdown(null);
+    this.ui.setStoryKeyHud(null);
     this.ui.setRideContextHint(null);
+    this.ui.setHazardPrompt(null);
     document.body.classList.remove('boosting', 'on-cart');
-    this.cleanupRideToHomeBase();
-    this.openStoryLevelCard();
+    this.audio.updateRoll(0, 0, false, false, false, { active: false, biome: 'home' });
+    this.thirdPersonCamera.setFovOffset(0);
+    this.environment.setWaterBoatMode(false);
+    this.ui.syncCentralPlayButton('hidden');
+
+    const overview = this.dailyClient.getOverview();
+    const spec = overview.spec;
+    const durationSec = this.expedition.getRunElapsedSec();
+    const activeProfile = this.expedition.account.settings.dailySpeedProfile;
+
+    const renderCard = (dailyResult: Awaited<ReturnType<DailyClient['submitDailyRun']>> | null) => {
+      if (this.expedition.state !== 'results') return;
+      const currentOverview = this.dailyClient.getOverview();
+      this.ui.showDailyResults(summary, dailyResult, currentOverview, this.dailyClient.wasLastSubmitServerValidated(), {
+        onPlayAgain: () => {
+          this.ui.hideCompletion();
+          this.cleanupRideToHomeBase();
+          this.startEndlessRide();
+        },
+        onReturnToStory: () => {
+          this.cleanupRideToHomeBase();
+          this.openStoryLevelCard();
+        },
+        onShareComment: () =>
+          this.dailyClient.shareComment({
+            dateKey: spec.dateKey,
+            distanceMeters: dailyResult?.validatedDistance ?? summary.distanceMeters,
+            score: dailyResult?.validatedScore ?? summary.score,
+            medal: dailyResult?.medal ?? 'none',
+            streak: dailyResult?.streak ?? currentOverview.streak,
+          }),
+        onSubscribeSubreddit: () => this.dailyClient.subscribeSubreddit(),
+      });
+    };
+
+    renderCard(null);
+    void this.dailyClient
+      .submitDailyRun({
+        runId: summary.runId,
+        dateKey: spec.dateKey,
+        seed: this.endlessTrack.getCurrentSeed() || spec.seed,
+        speedProfile: activeProfile,
+        distanceMeters: summary.distanceMeters,
+        durationSec,
+        goldCollected: summary.goldCollected,
+        diamondsCollected: summary.diamondsCollected,
+        shardsCollected: summary.shardsCollected,
+        treasuresCollected: summary.treasuresCollected,
+        maxCombo: summary.maxCombo,
+        waterSectionsCleared: summary.waterSectionsCleared,
+        endReason: summary.endReason,
+      })
+      .then((res) => {
+        if (!this.disposed && this.expedition.state === 'results') {
+          renderCard(res);
+        }
+      });
   }
 
   private cleanupRideToHomeBase(): void {
@@ -2066,9 +2245,13 @@ export class Game3D {
           } else {
             this.triggerRideDuck();
           }
-          return;
         }
       }
+
+      // During a ride, touch swipes are gameplay input (steer, jump, duck), never camera input.
+      // Keep suppressing camera rotation after the swipe is classified so the tail of a long
+      // vertical gesture cannot tilt the view after jump/duck has already fired.
+      if (e.pointerType === 'touch' && this.expedition.state === 'riding') return;
 
       this.thirdPersonCamera.handlePointerMove(dx, dy);
     };
@@ -2776,7 +2959,7 @@ export class Game3D {
     document.body.classList.toggle('boosting', boosting);
 
     const targetSpeed = computeRideTargetSpeed({
-      profileId: 'story',
+      profileId: this.expedition.runMode === 'story' ? 'story' : this.expedition.account.settings.dailySpeedProfile,
       storyLevel: this.expedition.activeStoryLevel,
       distanceMeters: this.rideDistance,
       boosting,

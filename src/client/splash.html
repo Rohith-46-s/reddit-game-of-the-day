@@ -9,21 +9,31 @@
     />
     <meta
       name="description"
-      content="Rescue Fern in a story-driven minecart adventure across the Redstone Rails."
+      content="Play today’s shared seeded canyon challenge or continue the story to rescue Fern."
     />
     <meta name="theme-color" content="#101a21" />
     <title>MINE-COASTER: REDSTONE RAILS</title>
   </head>
   <body class="app">
     <main class="splash-card">
-      <p class="route-meta">A STORY OF KEYS, RAILS AND RESCUE</p>
+      <p class="route-meta">TODAY’S SHARED CANYON CHALLENGE</p>
       <h1 class="title">REDSTONE RAILS</h1>
       <p class="description">
-        The Rail Baron has taken Fern. Ride the rails, collect every key and bring her home.
+        Ride today’s shared canyon seed, collect loot and chase the gold target. Story mode is waiting if you want to rescue Fern.
       </p>
 
+      <div class="stats-strip" aria-label="Daily challenge stats">
+        <div class="stat-cell"><span class="stat-label">Streak</span><strong class="stat-value" id="splash-streak">0d</strong></div>
+        <div class="stat-divider" aria-hidden="true"></div>
+        <div class="stat-cell"><span class="stat-label">Today’s Best</span><strong class="stat-value" id="splash-best">—</strong></div>
+        <div class="stat-divider" aria-hidden="true"></div>
+        <div class="stat-cell"><span class="stat-label">Riders</span><strong class="stat-value" id="splash-riders">0</strong></div>
+      </div>
+      <div class="player-row" id="splash-player" hidden>
+        <img class="snoovatar" id="splash-avatar" alt="" width="24" height="24" hidden />
+        <span id="splash-identity"></span>
+      </div>
       <button class="start-button" id="start-button" type="button">Play</button>
-
     </main>
     <script type="module" src="splash.ts" defer></script>
   </body>

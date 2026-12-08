@@ -12,9 +12,10 @@ import {
   getBuildingUpgradeCost,
   getUpgradeCost,
 } from './economy';
-import type { StoryFarmStateResponse, StoryPlantRequest } from '../../shared/api';
+import type { DailyCommentResponse, DailyOverviewResponse, DailySubmitResponse, SubscribeSubredditResponse, StoryFarmStateResponse, StoryPlantRequest } from '../../shared/api';
 import type { QualityTier } from './quality';
 import { CROP_MEAL_HOURS, GRACE_WINDOW_HOURS, HUNGRY_THRESHOLD_HOURS, MAX_FED_HOURS, MERCY_MEALS_PER_RUN } from '../../shared/story/farmRules';
+import { formatMedalLabel } from '../../shared/daily';
 import {
   getStoryLevelSpec,
 } from '../../shared/story/levels';
@@ -26,6 +27,7 @@ import {
   RideRunStats,
   type RunMode,
   type StoryLevelCompletionSummary,
+  type ExpeditionSummary,
 } from './expedition';
 import { PlacedBuildingSave, PlayerSettingsSave, SaveAccountData } from './storage';
 
@@ -36,6 +38,8 @@ export const PLAY_MENU_ITEMS = [
   { id: 'restart', label: 'Restart from last key', rideOnly: true },
   { id: 'settings', label: 'Settings', rideOnly: false },
 ] as const;
+
+export const DAILY_CHALLENGE_LABEL = 'Daily Challenge';
 
 export const SETTINGS_ITEMS = [
   'Sound',
@@ -71,6 +75,7 @@ export interface PlayMenuCallbacks {
 
 export interface StoryCallbacks {
   onPlayLevel: (level: number, resumeCheckpoint: boolean) => void;
+  onOpenDaily?: () => void;
 }
 
 export interface SettingsCallbacks {
@@ -218,6 +223,7 @@ export class UI {
   private currentFarmState: StoryFarmStateResponse | null = null;
   private storyFarmCallbacks: StoryFarmCallbacks | null = null;
   private farmAndFeedEl!: HTMLElement;
+  private dailyChallengeEl!: HTMLElement;
   private graphicsQuality: QualityTier = 'medium';
   private storyCountdownEl!: HTMLElement;
   private storyCountdownBadgeEl!: HTMLElement;
@@ -280,6 +286,7 @@ export class UI {
     this.buildCollectionsPanel();
     this.buildSettingsPanel();
     this.buildStoryPanel();
+    this.buildDailyChallengeCard();
     this.buildFarmAndFeed();
     this.buildMissionPanel();
     this.buildWorkshopPanel();
@@ -1299,10 +1306,56 @@ export class UI {
     const hunger = document.createElement('p'); hunger.textContent = this.currentFarmState?.ok ? `Fern: ${this.currentFarmState.hungerState} · ${this.currentFarmState.remainingHours.toFixed(1)} hours fed` : 'Fern’s food status is loading';
     level.append(name, keys, hunger);
     const actions = document.createElement('div'); actions.className = 'story-level-actions';
+    const daily = document.createElement('button'); daily.type = 'button'; daily.className = 'daily-primary-btn'; daily.textContent = DAILY_CHALLENGE_LABEL; daily.onclick = () => this.storyCallbacks?.onOpenDaily?.();
     const ride = document.createElement('button'); ride.type = 'button'; ride.className = 'dock-btn accent'; ride.textContent = 'Ride';
     ride.onclick = () => { this.closePanel(); this.storyCallbacks?.onPlayLevel(spec.level, account.story.checkpointDistanceMeters > 0); };
     const settings = document.createElement('button'); settings.type = 'button'; settings.className = 'dock-btn'; settings.textContent = 'Settings'; settings.onclick = () => this.openPanel('settings');
-    actions.append(ride, settings); card.append(header, sub, level, actions); panel.appendChild(card);
+    actions.append(daily, ride, settings); card.append(header, sub, level, actions); panel.appendChild(card);
+  }
+
+  private buildDailyChallengeCard(): void {
+    this.dailyChallengeEl = document.createElement('div');
+    this.dailyChallengeEl.id = 'daily-launch';
+    this.container.appendChild(this.dailyChallengeEl);
+  }
+
+  public showDailyChallengeCard(overview: DailyOverviewResponse, onPlay: () => void): void {
+    this.dailyChallengeEl.replaceChildren();
+    const card = document.createElement('section'); card.className = 'daily-launch-card';
+    const meta = document.createElement('div'); meta.className = 'daily-meta-line';
+    meta.textContent = `${overview.spec.dateLabel} · Daily #${overview.spec.routeNumber} · ${overview.spec.routeTitle}`;
+    const title = document.createElement('h1'); title.className = 'daily-launch-title'; title.textContent = 'TODAY’S CANYON CHALLENGE';
+    const desc = document.createElement('p'); desc.className = 'daily-launch-desc'; desc.textContent = 'Everyone rides the same seeded canyon today. Collect loot, dodge hazards and chase the daily distance targets.';
+    const stats = document.createElement('div'); stats.className = 'daily-stats-strip';
+    const stat = (label: string, value: string) => { const cell=document.createElement('div'); cell.className='daily-stat-cell'; const l=document.createElement('span'); l.className='daily-stat-label'; l.textContent=label; const v=document.createElement('strong'); v.className='daily-stat-value'; v.textContent=value; cell.append(l,v); return cell; };
+    stats.append(stat('Streak', `${overview.streak}d`), stat("Today’s best", overview.dailyBestScore > 0 ? `${overview.dailyBestScore.toLocaleString()} pts` : '—'), stat('Gold target', `${overview.spec.targets.goldMeters} m`));
+    const play = document.createElement('button'); play.type='button'; play.className='daily-primary-btn'; play.textContent=overview.playedToday ? 'Play today’s challenge again' : 'Play today’s challenge'; play.onclick=()=>{this.closeDailyChallengeCard();onPlay();};
+    const back = document.createElement('button'); back.type='button'; back.className='daily-secondary-btn'; back.textContent='Back to Rescue Fern'; back.onclick=()=>this.closeDailyChallengeCard();
+    card.append(meta,title,desc,stats,play,back); this.dailyChallengeEl.appendChild(card); this.dailyChallengeEl.classList.add('open');
+  }
+
+  public closeDailyChallengeCard(): void { this.dailyChallengeEl.classList.remove('open'); }
+
+  public showDailyResults(summary: ExpeditionSummary, result: DailySubmitResponse | null, overview: DailyOverviewResponse, authoritative: boolean, callbacks: {
+    onPlayAgain: () => void; onReturnToStory: () => void; onShareComment: () => Promise<DailyCommentResponse>; onSubscribeSubreddit: () => Promise<SubscribeSubredditResponse>;
+  }): void {
+    this.closePlayMenu(); this.closeDailyChallengeCard(); this.setRideContextHint(null); this.completionPanel.replaceChildren();
+    const card=document.createElement('section'); card.className=`daily-result-card ${summary.endReason === 'collision' ? 'crash' : ''}`;
+    const meta=document.createElement('div'); meta.className='daily-meta-line'; meta.textContent=`${overview.spec.dateLabel} · Daily #${overview.spec.routeNumber} · ${overview.spec.routeTitle}`;
+    const title=document.createElement('h2'); title.textContent=!result ? 'CHECKING DAILY RUN' : authoritative ? 'DAILY RUN COMPLETE' : 'LOCAL RUN COMPLETE';
+    const detail=document.createElement('p'); detail.className='daily-crash-banner'; detail.textContent=result?.ok ? `${authoritative ? 'Server-validated · ' : 'Local score · Not on the Reddit leaderboard · '}${summary.endReason === 'collision' ? 'Run ended at a hazard. ' : ''}${result.validatedDistance.toLocaleString()} m · ${result.validatedScore.toLocaleString()} pts · ${formatMedalLabel(result.medal)} · ${result.streak} day streak` : 'Your run has ended. The server is validating the result.';
+    const list=document.createElement('div'); list.className='daily-lb';
+    const heading=document.createElement('div'); heading.className='daily-lb-head'; heading.textContent=`Today’s top riders · ${result?.totalRidersToday ?? overview.totalRidersToday} players`; list.appendChild(heading);
+    const leaderboard=result?.leaderboard ?? overview.leaderboard;
+    for (const [i,entry] of leaderboard.slice(0,5).entries()) { const row=document.createElement('div'); row.className='daily-lb-row'; const who=document.createElement('span'); who.textContent=`#${i+1} ${entry.username}`; const score=document.createElement('span'); score.textContent=`${entry.score.toLocaleString()} · ${entry.distanceMeters} m`; row.append(who,score); list.appendChild(row); }
+    const actions=document.createElement('div'); actions.className='daily-result-actions';
+    const again=document.createElement('button'); again.type='button'; again.className='daily-primary-btn'; again.textContent='Play today’s challenge again'; again.onclick=()=>{this.hideCompletion();callbacks.onPlayAgain();};
+    const story=document.createElement('button'); story.type='button'; story.className='daily-secondary-btn'; story.textContent='Back to Rescue Fern'; story.onclick=()=>{this.hideCompletion();callbacks.onReturnToStory();};
+    actions.append(again,story);
+    const social=document.createElement('div'); social.className='daily-result-row';
+    const share=document.createElement('button'); share.type='button'; share.className='daily-secondary-btn'; share.textContent='Share in comments'; share.disabled=!result?.ok || !authoritative; share.onclick=()=>{void callbacks.onShareComment().then((res)=>this.showToast(res.message,res.ok?'ok':'warn'));};
+    const subscribe=document.createElement('button'); subscribe.type='button'; subscribe.className='daily-secondary-btn'; subscribe.textContent='Join subreddit'; subscribe.onclick=()=>{void callbacks.onSubscribeSubreddit().then((res)=>this.showToast(res.message,res.ok?'ok':'warn'));};
+    social.append(share,subscribe); card.append(meta,title,detail,list,actions,social); this.completionPanel.appendChild(card); this.completionPanel.style.display='flex';
   }
 
   public syncAccountSummaries(
@@ -2226,7 +2279,7 @@ export class UI {
   }
 
   public isPanelOpen(): boolean {
-    return this.activePanel !== null || this.isPlayMenuOpen() || this.isCompletionOpen() || this.farmAndFeedEl.classList.contains('open');
+    return this.activePanel !== null || this.isPlayMenuOpen() || this.isCompletionOpen() || this.farmAndFeedEl.classList.contains('open') || this.dailyChallengeEl.classList.contains('open');
   }
 
   private renderMissions(): void {

@@ -2,16 +2,16 @@
 
 **Ride the rails. Find the keys. Rescue Fern.**
 
-A Devvit Web story-driven 3D minecart game. The player follows seeded levels through the Redstone Rails, collects prison keys, avoids track hazards and unlocks gates to rescue Fern. Progress is saved locally and reconciled with the story progress service.
+A Devvit Web 3D minecart game with a shared seeded canyon challenge that changes each UTC day, plus a story campaign to rescue Fern. Daily runs submit telemetry to the existing server validator for scoring and the subreddit leaderboard; story levels save keys and checkpoints.
 
 ## Play
 
-1. Open a post and choose **Play** or **Continue**.
+1. Open a post and choose **Play**. The splash shows today’s route, streak, best score and rider count.
 2. Watch the opening scene or skip it.
-3. Select **Ride** on the current level card.
-4. Collect the required keys before reaching the prison gate. Each collected key saves a checkpoint.
-5. Use the food bowl to open **Farm and Feed**. Plant, water, harvest and feed crops using the story farm service to keep Fern fed.
-6. Clear levels to advance. After the final credits, choose **Start a new story** to restart at Level 0.
+3. On the current-level card, choose **Daily Challenge** for today’s shared seed or **Ride** to continue Fern’s story.
+4. In a daily run, steer, jump, duck and boost to collect loot and chase the daily distance/score targets. The server validates each submission and updates the daily leaderboard, streak and best.
+5. In story mode, collect the required keys before reaching each prison gate. Each collected key saves a checkpoint.
+6. Use the food bowl to open **Farm and Feed**. Plant, water, harvest and feed crops using the story farm service to keep Fern fed. After the final credits, choose **Start a new story** to restart at Level 0.
 
 Fern’s hunger is evaluated by the server. The feed timer is capped at 48 hours; the hungry threshold and grace period follow the server’s story farm rules. The server also validates story ride reports and progression. The client does not determine authoritative story rewards or hunger resets.
 
@@ -27,7 +27,7 @@ Sound, colour-blind assist, graphics quality (Low/Medium/High), Auto-eat and the
 
 ## Reddit / Devvit setup
 
-Requires Node.js 22 or newer and the Devvit CLI. Sign in with `npx devvit login`, then upload a private build with `npx devvit upload`. Playtest on a public test subreddit you moderate with fewer than 200 subscribers using `npx devvit playtest <subreddit>`. Use the subreddit moderator menu **Post Fern’s Rescue Story** to create an interactive post.
+Requires Node.js 22 or newer and the Devvit CLI. Sign in with `npx devvit login`, then upload a private build with `npx devvit upload`. Playtest on a public test subreddit you moderate with fewer than 200 subscribers using `npx devvit playtest <subreddit>`. Use the subreddit moderator menu **Post Today’s Canyon Challenge** to create an interactive post.
 
 Do not run `devvit publish` for the hackathon demo; the supplied official rules request an uploaded, privately installable app and a demo post, not a publishing submission.
 
@@ -42,4 +42,4 @@ npm run build
 
 ## Hackathon fit note
 
-The current V2 client presents a story-only campaign. It does not expose a daily challenge loop, which is a central part of the Game of the Day Hackathon brief. The server’s Daily routes remain in the project but are not part of the current player flow. Describe the submission accurately and consider this mismatch when completing the Devpost entry.
+The current client exposes the shared UTC-daily route, streak/best stats, server-validated score submission and leaderboard, alongside the Fern rescue story. The supplied hackathon rules say to upload and demo privately without publishing the app.

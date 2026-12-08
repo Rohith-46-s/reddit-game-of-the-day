@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { PLAY_MENU_ITEMS, SETTINGS_ITEMS } from './ui';
+import { DAILY_CHALLENGE_LABEL, PLAY_MENU_ITEMS, SETTINGS_ITEMS } from './ui';
 import { SAVE_SCHEMA_VERSION, createDefaultSaveData, sanitizeSaveData } from './storage';
 
 describe('V2 story-only menu surface', () => {
   it('exposes only the approved play menu items', () => {
     expect(PLAY_MENU_ITEMS.map((item) => item.label)).toEqual(['Resume', 'Restart from last key', 'Settings']);
     expect(PLAY_MENU_ITEMS.map((item) => item.id)).toEqual(['resume', 'restart', 'settings']);
+  });
+  it('keeps today’s shared challenge directly reachable from the current-level card', () => {
+    expect(DAILY_CHALLENGE_LABEL).toBe('Daily Challenge');
   });
   it('exposes only the approved settings', () => {
     expect(SETTINGS_ITEMS).toEqual(['Sound', 'Colour-blind assist', 'Graphics quality', 'Auto-eat', 'Show the house rule again']);

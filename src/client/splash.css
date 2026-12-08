@@ -129,6 +129,29 @@
   transform: scale(0.98);
 }
 
+.start-button:disabled {
+  cursor: wait;
+  filter: saturate(0.75);
+  opacity: 0.9;
+}
+
+.launching-game .start-button::before {
+  content: '';
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  margin-right: 9px;
+  vertical-align: -2px;
+  border: 2px solid rgba(28, 16, 8, 0.28);
+  border-top-color: #1c1008;
+  border-radius: 50%;
+  animation: launch-spin 0.75s linear infinite;
+}
+
+@keyframes launch-spin {
+  to { transform: rotate(360deg); }
+}
+
 .seed-note {
   font-size: 11px;
   color: #88a19e;
