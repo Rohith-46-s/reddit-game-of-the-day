@@ -276,4 +276,24 @@ The Devvit create command encountered an invalid existing authentication token; 
 - **Validation**: `npm test` (`10` `simulation.test.mjs` + `22` Vitest tests including `storyM3.test.ts`), `npm run type-check`, `npm run lint`, and `npm run build` pass cleanly; Daily/Free Ride 3,000 m golden track unchanged.
 - **Not verified**: No Playwright/Chromium browser visual check, no real mobile touch device, no live Reddit Redis playtest, and no `git` commit/branch creation (workspace lacks `.git`). Stopped at M3 Gate pending review before M4.
 
+## Latest milestone — V1 Ride Visibility
 
+- Created the local `final-polish` branch and replaced the solid tunnel roof shell with open arch ribs at up to 11 m spacing. Kept side posts and lanterns.
+- Applied `applyRideVisibilityFloor` after ride atmosphere blending. Riding enforces hemisphere intensity `≥0.95`, sun intensity `≥1.3`, fog density `≤0.0045`, vignette `≤0.16`, tone-mapping exposure `≥1.15`, and a headlamp at `7 m` ahead with a `30 m` range (`2.0` outside tunnels, `3.4` inside). The second existing point light serves as cool rim fill on the cart and rider.
+- Hazard colors now adapt between dark and light action-tinted variants to keep at least `3:1` contrast with each biome fog; emissive cues and top stripes remain visible. Story keys and gate locks use additive rings.
+- Added `rideVisibility.test.ts` for the floor, biome contrast and tunnel geometry. Gate verification passed: `10/10` Node tests, `31/31` Vitest tests, type-check, lint and build; the focused fingerprint/visibility run passed `8/8`. V1 was ready for its local milestone commit after this verification.
+- Browser availability check found no Playwright, Puppeteer or Chromium executable. No before/after screenshots or pixel check were captured; no live Reddit, mobile-device or physical-device playtest was done.
+
+
+
+
+## Latest milestone — Daily Challenge, V2 Story, mobile swipe and startup handoff
+
+- V2 reworks the client around the current-level story card, while keeping today’s shared daily challenge visible with route/date and streak/best stats. The Fern intro runs on each open; Farm and Feed uses server routes; pause controls remain story-safe; settings have five options and v6 adds `autoEat`. Level completion shows time, keys and coins; the final level includes credits and a server restart action for a new Level 0 story. Reddit post/menu copy uses the rescue story.
+- Daily challenge launch and result/leaderboard flows are active again through `DailyClient`; daily server routes and validation were not changed. Run results indicate whether the returned score was server validated or local fallback.
+- During rides, vertical and horizontal touch gestures are kept out of camera control after handling gameplay input; mouse camera drag is unchanged. This addresses the reported phone camera drift after jump/duck swipes.
+- **Validation:** `npm run type-check`, `npm run lint`, `npm test` (10 Node + 36 Vitest), and `npm run build` pass.
+- **Devvit playtest:** uploaded privately as `mine-coaster` v0.0.4.2 and installed for playtesting in `r/mine_coaster_dev`. URL: `https://www.reddit.com/r/mine_coaster_dev/?playtest=mine-coaster`. The playtest install is ready at v0.0.4.2. The user reports the game works on phone; the mobile camera fix was not independently reproduced on a device in this run.
+- Play/Continue now shows a disabled loading spinner. The expanded client keeps a startup loading overlay up during save/story hydration and dismisses it as the first Story intro beat appears, so the loading layer cannot overlap the cinematic UI. Startup errors show a refresh message.
+- **Validation this update:** type-check, lint, 10 Node + 36 Vitest tests, and production build pass. Uploaded privately and updated playtest install to v0.0.4.2.
+- **Hackathon gap:** a public demo post is still required; the observed `r/mine_coaster_dev` community is private. The Devpost submission itself has not been entered. No app publishing submission has been made. Preserve pre-existing untracked `.kilo/` and `reference_image/` directories.

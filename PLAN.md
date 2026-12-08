@@ -23,7 +23,7 @@
 
 ## Known limitations
 
-- Reddit live interactive post playtesting (`devvit playtest`) and physical mobile device QA remain unverified in this headless container.
+- A private Devvit playtest install is active in `r/mine_coaster_dev`; in-game Reddit interaction and physical mobile device QA still need hands-on verification.
 - Phase 1 has not been playtested on physical mobile devices.
 - The official Devvit CLI dependency tree contains npm audit findings; the available forced remediation requires a breaking major upgrade.
 
@@ -156,4 +156,44 @@
 - [x] **Verification**: Added `storyM3.test.ts` and ran `npm test`, `npm run type-check`, `npm run lint`, and `npm run build` clean; Daily/Free Ride 3,000 m golden track fingerprint unchanged.
 - **Known limits**: No `.git` repository present (branch `story-mode` not created), and no Playwright/Chromium, real mobile touch device, or live Reddit Redis playtest verification performed in this container. Waiting at M3 gate before starting M4 (server story progress & validation).
 
+## Current milestone — V1: Ride Visibility
 
+- [x] Replaced solid tunnel, crystal-cave and water-tunnel roof shells with open arch ribs at no more than 11 m spacing; retained side posts and lanterns.
+- [x] Added the ride visibility floor for ambient/sun light, fog, vignette and exposure; raised the ride headlamp to 2.0 outside tunnels and 3.4 inside, 7 m ahead, with a 30 m range. The second existing point light follows the rider as a cool rim fill, preserving the two-point-light cap.
+- [x] Made hazard surfaces adapt to biome fog luminance, kept action-colored emissive cues, added a bright top stripe, and changed key/gate rings to additive glow geometry.
+- [x] Added floor, contrast and tunnel-shell regression tests. `npm run type-check`, `npm run lint`, `npm test`, and `npm run build` pass on this branch.
+- **Known limits**: No Playwright/Puppeteer/Chromium is installed, so before/after ride screenshots and the pixel check were not performed. Visual readability, 60 m ring visibility, and physical-device behavior remain unverified. Continue at the V1 gate before V2.
+
+
+
+
+## Current milestone — V2 Story-only flow
+
+- [x] Kept one Play/Continue entry with UTC daily route/date and daily streak/best/rider stats; the Fern intro cutscene runs whenever the game opens, with Skip available.
+- [x] Reduced story navigation to the current level card with level, key and hunger status plus Ride, and restored a Daily Challenge card and server-validated daily result/leaderboard loop. The old speed-profile picker and pause exit/home actions remain removed.
+- [x] Added Farm and Feed from the food-bowl HUD and level-clear card, backed by the existing story farm endpoints; story progress and hunger status hydrate from the server. Daily routes and server-side story validation were left unchanged.
+- [x] Added the five approved settings, v6 save migration with `autoEat` defaulting off, level-complete rewards/credits and Start a new story action. Reddit post/menu copy now describes Fern’s rescue.
+- [x] V2 code gates pass: type-check, lint, 10 Node simulations, 35 Vitest tests and production build. Story-only menu and v5→v6 save migration have focused regression coverage.
+
+**Known limitations:** This environment has no browser automation package or Chromium executable, so story navigation, rendering and screenshot QA cannot be claimed. Physical-device and Reddit playtests remain outstanding. `dailySpeedProfile` is retained only for old-save parsing; `src/client/game3d/dailyClient.ts` has no active client import.
+
+
+## Current milestone — Daily challenge loop + V2 Story
+
+- [x] Restored the Daily Challenge entry point beside Story in the expanded game, with today’s route/profile overview, replay and results flows.
+- [x] Connected run submission to `DailyClient`; only server-validated results can be shared to comments or shown as leaderboard-eligible. Local fallback results are labeled as local.
+- [x] Restored the splash page’s daily route, streak, best score and rider stats while keeping Story continuation available.
+- [x] Updated the post title and moderator menu for today’s challenge; documented the daily-first entry and V2 Story mode.
+- [x] Validated with `npm run type-check`, `npm run lint`, `npm test` (10 Node + 36 Vitest), and `npm run build`.
+- [x] Uploaded privately and updated the Devvit playtest install in `r/mine_coaster_dev` (v0.0.3.2).
+- [x] During rides, mobile touch gestures now trigger gameplay swipes without rotating the camera; the in-game test on a phone was reported working by the user.
+- [ ] Continue manual inline/expanded and physical-device checks as desired. This update was validated by automated checks and a successful private upload; we did not reproduce the touch interaction in this environment.
+
+
+## Current milestone — Play launch loading + intro handoff
+
+- [x] Play/Continue disables after the first tap, shows a spinner and “Loading…” while requesting expanded mode, and restores itself if expansion throws.
+- [x] The expanded game opens with a full-screen loading layer while the save and story state hydrate. It is removed in the same synchronous intro beat callback that installs the cinematic caption and framing, preventing the startup world/HUD from showing underneath the Story intro. Startup failures leave a readable recovery message.
+- [x] Validation passed: `npm run type-check`, `npm run lint`, `npm test` (10 Node + 36 Vitest), `npm run build`.
+- [x] Uploaded privately and updated the `r/mine_coaster_dev` playtest install to v0.0.4.2.
+- [ ] Hackathon submission still needs a public demo post (the current `r/mine_coaster_dev` is private) and the Devpost entry. App remains unpublished, as requested by the rules.

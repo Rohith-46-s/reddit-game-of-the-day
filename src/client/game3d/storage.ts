@@ -11,7 +11,7 @@ import {
 } from '../../shared/story/levels';
 import { createStoryCheckpointState } from '../../shared/story/keys';
 
-export const SAVE_SCHEMA_VERSION = 5;
+export const SAVE_SCHEMA_VERSION = 6;
 const IDB_NAME = 'mine-coaster-redstone-rails-db';
 const IDB_STORE = 'account';
 const IDB_KEY = 'player-profile-v2';
@@ -52,6 +52,7 @@ export interface PlayerSettingsSave {
   colorBlindAssist: boolean;
   soundEnabled: boolean;
   dailySpeedProfile: DailySpeedProfileId;
+  autoEat: boolean;
 }
 
 export interface TutorialClearsSave {
@@ -151,6 +152,7 @@ export function createDefaultSaveData(): SaveAccountData {
       colorBlindAssist: false,
       soundEnabled: true,
       dailySpeedProfile: DEFAULT_DAILY_SPEED_PROFILE,
+      autoEat: false,
     },
     tutorialClears: {
       JUMP: 0,
@@ -326,6 +328,7 @@ export function sanitizeSaveData(raw: unknown): SaveAccountData {
       dailySpeedProfile: isValidDailySpeedProfileId(settingsRaw.dailySpeedProfile)
         ? settingsRaw.dailySpeedProfile
         : DEFAULT_DAILY_SPEED_PROFILE,
+      autoEat: settingsRaw.autoEat === true,
     },
     tutorialClears: {
       JUMP: clampedInt(clearsRaw.JUMP, 0, 999, 0),

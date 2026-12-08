@@ -29,8 +29,8 @@
   "menu": {
     "items": [
       {
-        "label": "Post Today's Canyon Run",
-        "description": "Launch today's seeded Redstone Rails daily expedition post",
+        "label": "Post Today's Canyon Challenge",
+        "description": "Create today’s shared canyon run and invite players to rescue Fern in Story mode",
         "location": "subreddit",
         "forUserType": "moderator",
         "endpoint": "/internal/menu/post-create"

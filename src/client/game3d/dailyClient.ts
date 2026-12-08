@@ -95,6 +95,7 @@ async function fetchJsonSafe<T>(url: string, init?: RequestInit): Promise<T | nu
 export class DailyClient {
   private overview: DailyOverviewResponse;
   private activeProfile: DailySpeedProfileId;
+  private lastSubmitAuthoritative = false;
 
   constructor(initialProfile: DailySpeedProfileId = DEFAULT_DAILY_SPEED_PROFILE) {
     this.activeProfile = initialProfile;
@@ -197,7 +198,10 @@ export class DailyClient {
     return this.overview;
   }
 
+  public wasLastSubmitServerValidated(): boolean { return this.lastSubmitAuthoritative; }
+
   public async submitDailyRun(telemetry: DailySubmitRequest): Promise<DailySubmitResponse> {
+    this.lastSubmitAuthoritative = false;
     const profile = isValidDailySpeedProfileId(telemetry.speedProfile)
       ? telemetry.speedProfile
       : this.activeProfile;
@@ -235,6 +239,7 @@ export class DailyClient {
     });
 
     if (remote && remote.ok) {
+      this.lastSubmitAuthoritative = true;
       this.overview = {
         ...this.overview,
         speedProfile: profile,

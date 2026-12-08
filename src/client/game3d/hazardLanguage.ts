@@ -77,6 +77,31 @@ export const HAZARD_ACTION_STYLES: Record<
   },
 };
 
+const HAZARD_CONTRAST_COLORS: Record<HazardAction, readonly [dark: number, light: number]> = {
+  JUMP: [0x6d5300, 0xffe36b],
+  DUCK: [0x005568, 0x76efff],
+  STEER: [0x783100, 0xffac72],
+};
+
+export function relativeLuminance(hex: number): number {
+  const channels = [(hex >> 16) & 0xff, (hex >> 8) & 0xff, hex & 0xff].map((channel) => {
+    const value = channel / 255;
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  });
+  return channels[0]! * 0.2126 + channels[1]! * 0.7152 + channels[2]! * 0.0722;
+}
+
+export function contrastRatio(firstHex: number, secondHex: number): number {
+  const first = relativeLuminance(firstHex);
+  const second = relativeLuminance(secondHex);
+  return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
+}
+
+export function getContrastingHazardColor(action: HazardAction, fogHex: number): number {
+  const [dark, light] = HAZARD_CONTRAST_COLORS[action];
+  return contrastRatio(dark, fogHex) >= contrastRatio(light, fogHex) ? dark : light;
+}
+
 export const HAZARD_LANGUAGE_TABLE: Record<EndlessObstacleKind, HazardVisualSpec> = {
   'low-barrier': {
     kind: 'low-barrier',

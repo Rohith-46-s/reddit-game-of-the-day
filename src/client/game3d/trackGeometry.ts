@@ -1025,6 +1025,7 @@ export interface SharedStoryGeos {
   gatePillarGeo: THREE.CylinderGeometry;
   gateArchGeo: THREE.BoxGeometry;
   gateLockOrbGeo: THREE.OctahedronGeometry;
+  gateLockRingGeo: THREE.TorusGeometry;
   gateBannerGeo: THREE.PlaneGeometry;
 }
 
@@ -1051,11 +1052,12 @@ export function createStoryGeos(track: THREE.BufferGeometry[]): SharedStoryGeos 
     track,
   );
 
-  const keyHaloGeo = new THREE.TorusGeometry(0.76, 0.055, 8, 22);
+  const keyHaloGeo = new THREE.TorusGeometry(1.05, 0.085, 8, 24);
   const keyBeamGeo = new THREE.CylinderGeometry(0.18, 0.56, 7.5, 10, 1, true);
   const gatePillarGeo = new THREE.CylinderGeometry(0.36, 0.48, 6.2, 10);
   const gateArchGeo = new THREE.BoxGeometry(6.8, 0.9, 0.85);
   const gateLockOrbGeo = new THREE.OctahedronGeometry(0.26, 0);
+  const gateLockRingGeo = new THREE.TorusGeometry(0.6, 0.09, 6, 20);
   const gateBannerGeo = new THREE.PlaneGeometry(5.6, 1.5);
 
   track.push(
@@ -1064,6 +1066,7 @@ export function createStoryGeos(track: THREE.BufferGeometry[]): SharedStoryGeos 
     gatePillarGeo,
     gateArchGeo,
     gateLockOrbGeo,
+    gateLockRingGeo,
     gateBannerGeo,
   );
 
@@ -1074,6 +1077,7 @@ export function createStoryGeos(track: THREE.BufferGeometry[]): SharedStoryGeos 
     gatePillarGeo,
     gateArchGeo,
     gateLockOrbGeo,
+    gateLockRingGeo,
     gateBannerGeo,
   };
 }

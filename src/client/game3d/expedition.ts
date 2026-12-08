@@ -425,16 +425,7 @@ export class ExpeditionController {
     };
   }
 
-  public shouldPlayStoryIntro(): boolean {
-    return !this.account.story.introSeen;
-  }
 
-  public markStoryIntroSeen(): void {
-    if (!this.account.story.introSeen) {
-      this.account.story.introSeen = true;
-      this.persist();
-    }
-  }
 
   public collectStoryKey(
     keyIndex: number,

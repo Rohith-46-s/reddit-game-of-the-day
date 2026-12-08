@@ -7,6 +7,13 @@ const _idealOffset = new THREE.Vector3();
 const _idealPos = new THREE.Vector3();
 const _rayOrigin = new THREE.Vector3();
 const _rayDir = new THREE.Vector3();
+const _obstacleBounds = new THREE.Box3();
+
+interface ObstacleMaterialState {
+  opacity: number;
+  transparent: boolean;
+  depthWrite: boolean;
+}
 
 function wrapAngleDiff(target: number, current: number): number {
   let diff = target - current;
@@ -49,6 +56,7 @@ export class ThirdPersonCamera {
   // Obstruction & terrain clamping
   private readonly raycaster = new THREE.Raycaster();
   private readonly obstacles: THREE.Object3D[] = [];
+  private readonly obstacleMaterialStates = new Map<THREE.Material, ObstacleMaterialState>();
   private groundHeightFn: ((x: number, z: number) => number) | null = null;
 
   // Dynamic ride FOV & camera shake
@@ -96,6 +104,7 @@ export class ThirdPersonCamera {
 
   public setRiding(riding: boolean): void {
     this.riding = riding;
+    for (const obstacle of this.obstacles) obstacle.userData.cameraObstacle = !riding;
     this.targetDistance = riding ? 6.6 : 5.4;
     this.targetHeight = riding ? 2.55 : 2.15;
     this.targetLookHeight = riding ? 1.48 : 1.2;
@@ -103,6 +112,7 @@ export class ThirdPersonCamera {
       this.rideLookIdleTimer = 0;
     } else {
       this.targetFovOffset = 0;
+      this.restoreRideObstacleMaterials();
     }
   }
 
@@ -191,7 +201,7 @@ export class ThirdPersonCamera {
 
     // Obstruction raycast from character head/chest to desired camera position (skipped during QA debug orbit)
     let desiredDist = _idealPos.distanceTo(_rayOrigin.copy(_idealLook));
-    if (!this.debugOrbit && this.obstacles.length > 0 && desiredDist > 0.01) {
+    if (!this.riding && !this.debugOrbit && this.obstacles.length > 0 && desiredDist > 0.01) {
       _rayDir.copy(_idealPos).sub(_rayOrigin).normalize();
       this.raycaster.set(_rayOrigin, _rayDir);
       this.raycaster.far = desiredDist;
@@ -247,6 +257,7 @@ export class ThirdPersonCamera {
     this.pivot.lookAt(this.smoothedLook);
 
     this.camera.position.copy(this.smoothedPos);
+    if (this.riding) this.guardNearbyRideObstacles();
     if (this.shakeTrauma > 0.002) {
       this.shakeTime += safeDt * 42;
       const amp = this.shakeTrauma * this.shakeTrauma * 0.24;
@@ -255,6 +266,51 @@ export class ThirdPersonCamera {
       this.shakeTrauma = Math.max(0, this.shakeTrauma - safeDt * 2.1);
     }
     this.camera.lookAt(this.smoothedLook);
+  }
+
+  private guardNearbyRideObstacles(): void {
+    const cameraPosition = this.camera.position;
+    const closeMaterials = new Set<THREE.Material>();
+    for (const object of this.obstacles) {
+      if (!(object instanceof THREE.Mesh)) continue;
+      _obstacleBounds.setFromObject(object);
+      const close = _obstacleBounds.distanceToPoint(cameraPosition) < 0.5;
+      if (!close) continue;
+      const materials = Array.isArray(object.material) ? object.material : [object.material];
+      for (const material of materials) closeMaterials.add(material);
+    }
+
+    for (const material of [...this.obstacleMaterialStates.keys()]) {
+      if (!closeMaterials.has(material)) this.restoreObstacleMaterial(material);
+    }
+    for (const material of closeMaterials) {
+      if (!this.obstacleMaterialStates.has(material)) {
+        this.obstacleMaterialStates.set(material, {
+          opacity: material.opacity,
+          transparent: material.transparent,
+          depthWrite: material.depthWrite,
+        });
+      }
+      material.transparent = true;
+      material.opacity = 0.2;
+      material.depthWrite = false;
+      material.needsUpdate = true;
+    }
+  }
+
+  private restoreRideObstacleMaterials(): void {
+    for (const material of this.obstacleMaterialStates.keys()) this.restoreObstacleMaterial(material);
+    this.obstacleMaterialStates.clear();
+  }
+
+  private restoreObstacleMaterial(material: THREE.Material): void {
+    const saved = this.obstacleMaterialStates.get(material);
+    if (!saved) return;
+    material.opacity = saved.opacity;
+    material.transparent = saved.transparent;
+    material.depthWrite = saved.depthWrite;
+    material.needsUpdate = true;
+    this.obstacleMaterialStates.delete(material);
   }
 
   public resize(aspect: number): void {
