@@ -1764,3 +1764,7 @@ body.in-cutscene #ride-context-hint {
 .farm-feed-food-row span,.farm-feed-plot-row span { flex:1; }
 .farm-feed-food-row button,.farm-feed-plot-row button,.farm-feed-plot-row select { min-height:36px; }
 @media (max-width: 520px) { .story-hunger-label { min-width:0; font-size:10px; } .story-hunger-track { width:62px; } .farm-feed-food-row,.farm-feed-plot-row { flex-wrap:wrap; } }
+
+
+/* V2 keeps the world view but removes the unused home-walking controls. */
+#joystick, #action-buttons { display: none !important; }
