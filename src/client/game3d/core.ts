@@ -10,7 +10,7 @@ import { BiomeKind, EndlessCollisionEvent, EndlessTrackManager } from './endless
 import { VillageSystem } from './village';
 import { getBuildingDefinition } from './economy';
 import { SaveAccountData } from './storage';
-import { DailyClient } from './dailyClient';
+import type { StoryFarmStateResponse } from '../../shared/api';
 import {
   AtmosphereBiomeKey,
   BlendedAtmosphereState,
@@ -169,11 +169,14 @@ export class Game3D {
   private audio = new AudioSystem();
   private ui!: UI;
   private readonly expedition = new ExpeditionController();
-  private readonly dailyClient = new DailyClient();
   private readonly storyClient = new StoryClient();
+  private storyFarmState: StoryFarmStateResponse | null = null;
+  private farmRefreshClock = 0;
+  private autoEatUsedForHunger = false;
+  private farmReturnToRide = false;
+  private farmRestartCount: number | null = null;
 
   private hudClock = 0;
-  private cloudSyncTimer: number | null = null;
 
   // On-foot physics
   private grounded = true;
@@ -384,15 +387,13 @@ export class Game3D {
 
     this.expedition.setOnAccountChanged((acc) => {
       this.syncAccountState(acc);
-      this.scheduleCloudSync(acc);
     });
     this.syncAccountState(this.expedition.account);
     void this.expedition.hydrateAccount().then((acc) => {
-      if (!this.disposed) this.syncAccountState(acc);
+      if (this.disposed) return;
+      this.syncAccountState(acc);
+      return this.beginStorySession();
     });
-
-    this.openDailyLaunch();
-    void this.hydrateDailyAndCloud();
 
     this.setupLights();
     this.postfx = new PostFXManager(
@@ -586,6 +587,7 @@ export class Game3D {
 
   public applyQualityTier(tier: QualityTier, persist = true): void {
     this.qualityTier = tier;
+    this.ui?.setGraphicsQuality(tier);
     this.qualityPreset = QUALITY_PRESETS[tier];
     if (persist) {
       saveQualityTierPreference(tier);
@@ -621,74 +623,49 @@ export class Game3D {
     this.village.group.visible = stage !== 'deep';
   }
 
-  private openDailyLaunch(): void {
-    this.ui.showDailyLaunchCard(
-      this.dailyClient.getOverview(),
-      () => this.startEndlessRide(),
-      () => {
-        this.ui.showToast('Explore Homestead, Build Village, or tap ▶ to ride anytime.', 'ok');
-      },
-      (profile) => {
-        this.expedition.updateSettings({ dailySpeedProfile: profile });
-        this.dailyClient.setSpeedProfile(profile);
-        this.openDailyLaunch();
-        void this.dailyClient.refreshOverview(profile).then(() => {
-          if (!this.disposed && this.ui.isDailyLaunchOpen()) {
-            this.openDailyLaunch();
-          }
-        });
-      },
-      () => this.openStoryChapterMap(),
-    );
-  }
+  private openStoryLevelCard(): void { this.ui.openPanel('story'); }
 
-  private openStoryChapterMap(): void {
-    this.ui.openPanel('story');
-    const st = this.expedition.account.story;
-    this.ui.showFernSpeech(
-      getMenuFernLine({
-        highestUnlockedLevel: st.highestUnlockedLevel,
-        currentLevel: st.currentLevel,
-        collectedKeysCount: st.collectedKeyIndices.length,
-        freeRideUnlocked: st.freeRideUnlocked,
-      }),
-      3.0,
-    );
-  }
-
-  private async hydrateDailyAndCloud(): Promise<void> {
-    const profile = this.expedition.account.settings.dailySpeedProfile;
-    const overview = await this.dailyClient.refreshOverview(profile);
-    if (this.disposed) return;
-    if (this.ui.isDailyLaunchOpen()) {
-      this.openDailyLaunch();
-    }
-    if (overview.connectedToReddit && overview.username) {
-      const cloud = await this.dailyClient.fetchCloudAccount();
-      if (!this.disposed && cloud) {
-        const merged = this.expedition.mergeCloudAccount(cloud);
-        this.syncAccountState(merged);
-      }
-    }
+  private async beginStorySession(): Promise<void> {
     const serverStory = await this.storyClient.fetchServerProgress();
-    if (!this.disposed && serverStory && serverStory.ok && serverStory.hasServerProgress) {
-      const { reconciled, disagreed } = this.expedition.reconcileServerStoryProgress(
-        serverStory.progress,
-        serverStory.hasServerProgress,
-      );
-      if (reconciled) {
-        this.syncAccountState(this.expedition.account);
-        if (disagreed) {
-          this.ui.showToast('Progress restored from your account.', 'ok');
-        }
+    if (this.disposed) return;
+    if (serverStory?.ok && serverStory.hasServerProgress) {
+      const { reconciled } = this.expedition.reconcileServerStoryProgress(serverStory.progress, true);
+      if (reconciled) this.syncAccountState(this.expedition.account);
+    }
+    await this.refreshStoryFarm();
+    if (this.disposed) return;
+    this.playStoryIntroCutscene(() => this.openStoryLevelCard());
+  }
+
+  private async refreshStoryFarm(): Promise<StoryFarmStateResponse | null> {
+    const state = await this.storyClient.fetchFarmState();
+    if (this.disposed || !state) return null;
+    this.storyFarmState = state;
+    this.ui.setStoryFarmState(state);
+    if (state.hungerState === 'fed') this.autoEatUsedForHunger = false;
+    if (this.farmRestartCount !== null && state.restartsCount > this.farmRestartCount) {
+      this.farmRestartCount = state.restartsCount;
+      const progress = await this.storyClient.fetchServerProgress();
+      if (progress?.ok && progress.hasServerProgress) this.expedition.reconcileServerStoryProgress(progress.progress, true);
+      if (this.expedition.state === 'riding' || this.expedition.state === 'paused') this.cleanupRideToHomeBase();
+      this.syncAccountState(this.expedition.account);
+      this.ui.showStarvationDeath(() => this.openStoryLevelCard());
+      return null;
+    }
+    this.farmRestartCount = state.restartsCount;
+    if (this.expedition.account.settings.autoEat && !this.autoEatUsedForHunger && state.ok && state.hungerState !== 'fed') {
+      const food = Object.entries(state.pantry).find(([, count]) => count > 0);
+      if (food) {
+        this.autoEatUsedForHunger = true;
+        const updated = await this.storyClient.eatCrop({ cropId: food[0] as import('../../shared/story/cropCatalog').CropId });
+        if (!this.disposed && updated) { this.storyFarmState = updated; this.ui.setStoryFarmState(updated); }
       }
     }
+    return this.storyFarmState;
   }
 
   private async submitStoryLegReport(report: StoryRunReport): Promise<void> {
-    const username = this.dailyClient.getOverview().username;
-    const payload: StoryRunReport = username ? { ...report, username } : report;
-    const res = await this.storyClient.submitStoryReport(payload);
+    const res = await this.storyClient.submitStoryReport(report);
     if (this.disposed || !res) return;
 
     if (res.ok) {
@@ -712,23 +689,11 @@ export class Game3D {
     }
   }
 
-  private scheduleCloudSync(acc: SaveAccountData): void {
-    if (this.cloudSyncTimer !== null) {
-      window.clearTimeout(this.cloudSyncTimer);
-    }
-    this.cloudSyncTimer = window.setTimeout(() => {
-      this.cloudSyncTimer = null;
-      void this.dailyClient.pushCloudAccount(acc);
-    }, 1200);
-  }
-
   private applySettingsSideEffects(account: SaveAccountData): void {
+    this.ui.setGraphicsQuality(this.qualityTier);
     this.audio.setMuted(!account.settings.soundEnabled);
     this.ui.setMutedIcon(!account.settings.soundEnabled);
     this.endlessTrack.setColorBlindAssist(account.settings.colorBlindAssist);
-    if (this.dailyClient.getSpeedProfile() !== account.settings.dailySpeedProfile) {
-      this.dailyClient.setSpeedProfile(account.settings.dailySpeedProfile);
-    }
   }
 
   private syncAccountState(account: SaveAccountData): void {
@@ -744,6 +709,8 @@ export class Game3D {
   }
 
   private wireCallbacks(): void {
+    void this.enterBuildMode;
+    void this.enterFarmMode;
     this.ui.setRideControlCallbacks({
       onSteer: (dir, pressed) => {
         this.audio.unlock();
@@ -775,85 +742,43 @@ export class Game3D {
 
     this.ui.setPlayMenuCallbacks({
       onOpenMenu: () => {
-        this.audio.unlock();
-        const st = this.expedition.state;
-        if (st === 'crashing' || st === 'results') return;
-        if (st === 'riding') {
-          this.pauseEndlessRide(true);
-        } else if (st === 'paused') {
-          if (this.ui.isPlayMenuOpen()) {
-            this.resumeEndlessRide();
-          } else {
-            this.ui.openPlayMenu(true, this.expedition.account);
-          }
-        } else {
-          if (this.ui.isPlayMenuOpen()) {
-            this.ui.closePlayMenu();
-          } else {
-            this.ui.openPlayMenu(false, this.expedition.account);
-          }
-        }
+        if (this.expedition.state === 'crashing' || this.expedition.state === 'results' || this.expedition.state === 'cutscene') return;
+        if (this.expedition.state === 'riding') this.pauseEndlessRide(true);
+        else if (this.expedition.state === 'paused') this.resumeEndlessRide();
+        else this.ui.openPlayMenu(false, this.expedition.account);
       },
-      onStartRide: () => this.startEndlessRide(),
-      onOpenStoryMap: () => this.openStoryChapterMap(),
       onResumeRide: () => this.resumeEndlessRide(),
-      onPauseRide: () => this.pauseEndlessRide(true),
-      onExitRideToHome: () => {
-        if (this.expedition.runMode === 'story') {
-          const res = this.expedition.finalizeStoryCheckpointCrash('abort');
-          void this.submitStoryLegReport(res.report);
-          this.cleanupRideToHomeBase();
-          this.ui.showToast('Story progress saved — returned to Homestead.', 'ok');
-        } else {
-          this.exitRideToResults();
-        }
+      onRestartFromLastKey: () => {
+        const level = this.expedition.activeStoryLevel;
+        this.cleanupRideToHomeBase();
+        this.startStoryRide(level, true);
       },
-      onGoHome: () => this.switchToHomeMode(),
-      onEnterBuild: () => this.enterBuildMode(),
-      onEnterFarm: () => this.enterFarmMode(),
-      onOpenShop: () => this.ui.openPanel('shop'),
-      onOpenCollections: () => this.ui.openPanel('collections'),
       onOpenSettings: () => this.ui.openPanel('settings'),
     });
-
-    this.ui.setStoryCallbacks({
-      onPlayLevel: (level, resumeCheckpoint) => {
-        if (!resumeCheckpoint && this.expedition.shouldPlayStoryIntro()) {
-          this.expedition.markStoryIntroSeen();
-          this.playStoryIntroCutscene(() => {
-            this.startStoryRide(level, false);
-          });
-          return;
-        }
-        this.startStoryRide(level, resumeCheckpoint);
-      },
-      onReplayIntro: () => {
-        this.expedition.markStoryIntroSeen();
-        this.playStoryIntroCutscene(() => {
-          this.cleanupRideToHomeBase();
-          this.ui.openPanel('story');
-        });
+    this.ui.setStoryCallbacks({ onPlayLevel: (level, resume) => this.startStoryRide(level, resume) });
+    this.ui.setSettingsCallbacks({
+      onUpdateSettings: (patch) => { this.expedition.updateSettings(patch); this.applySettingsSideEffects(this.expedition.account); void this.refreshStoryFarm(); },
+      onSetQuality: (tier) => this.applyQualityTier(tier),
+      onShowHouseRule: () => this.ui.showHouseRule(),
+      onCloseSettings: (returnToStory) => {
+        if (returnToStory) this.openStoryLevelCard();
+        else if (this.expedition.state === 'paused') this.ui.openPlayMenu(true, this.expedition.account);
+        else this.openStoryLevelCard();
       },
     });
-
-    this.ui.setSettingsCallbacks({
-      onUpdateSettings: (patch) => {
-        const updated = this.expedition.updateSettings(patch);
-        this.applySettingsSideEffects(this.expedition.account);
-        if (patch.dailySpeedProfile) {
-          this.dailyClient.setSpeedProfile(updated.dailySpeedProfile);
-          void this.dailyClient.refreshOverview(updated.dailySpeedProfile);
-        }
+    this.ui.setStoryFarmCallbacks({
+      onOpen: () => {
+        this.farmReturnToRide = this.expedition.state === 'riding';
+        if (this.farmReturnToRide) this.pauseEndlessRide(false);
+        void this.refreshStoryFarm().then((state) => state && this.ui.showFarmAndFeed(state));
       },
-      onResetTutorialPrompts: () => {
-        this.expedition.resetTutorialClears();
-        this.ui.showToast('HUD action prompts reset for the next 3 clears each.', 'ok');
-      },
-      onReplayIntro: () => {
-        this.expedition.markStoryIntroSeen();
-        this.playStoryIntroCutscene(() => {
-          this.cleanupRideToHomeBase();
-        });
+      onPlant: (request) => { void this.storyClient.plantCrop(request).then(() => this.refreshStoryFarm()); },
+      onWater: (plotId) => { void this.storyClient.waterCrop({ plotId }).then(() => this.refreshStoryFarm()); },
+      onHarvest: (plotId) => { void this.storyClient.harvestCrop({ plotId }).then(() => this.refreshStoryFarm()); },
+      onEat: (cropId) => { void this.storyClient.eatCrop({ cropId }).then(() => this.refreshStoryFarm()); },
+      onClose: () => {
+        if (this.farmReturnToRide) { this.farmReturnToRide = false; this.resumeEndlessRide(); }
+        else this.openStoryLevelCard();
       },
     });
 
@@ -1150,8 +1075,8 @@ export class Game3D {
     this.velZ = 0;
     this.thirdPersonCamera.setRiding(false);
     this.ui.syncCentralPlayButton('play');
-    this.ui.setLocation('Crystal Canyon · Home Base');
-    this.ui.setControlsHint('WASD to move • Shift to run • Space to jump • E to interact • ▶ Central Play Menu');
+    this.ui.setLocation('Redstone Rails · Rescue Fern');
+    this.ui.setControlsHint('Use the food bowl to care for Fern · Tap ▶ to continue');
   }
 
   private enterBuildMode(): void {
@@ -1196,98 +1121,6 @@ export class Game3D {
     this.ui.openPanel('farm');
   }
 
-  public startEndlessRide(): void {
-    if (
-      this.expedition.state === 'riding' ||
-      this.expedition.state === 'paused' ||
-      this.expedition.state === 'crashing' ||
-      this.expedition.state === 'cutscene'
-    ) {
-      return;
-    }
-    this.audio.unlock();
-    this.ui.closePanel();
-    this.ui.closePlayMenu();
-    this.ui.closeDailyLaunchCard();
-    this.ui.closeBuildDock();
-    this.ui.hideCompletion();
-    this.ui.hideCutsceneOverlay();
-    this.ui.hideFernSpeech();
-    this.character.setCutsceneMood('none');
-    this.village.setBuildMode(false);
-    document.body.classList.remove('in-build', 'in-farm', 'boosting');
-
-    if (!this.expedition.startNewExpedition()) return;
-
-    const activeProfile = this.expedition.account.settings.dailySpeedProfile;
-    const profileSpec = SPEED_PROFILES[activeProfile];
-    this.rideDistance = 0;
-    this.currentRideSpeed = profileSpec.startSpeed * 0.78;
-    this.rideLateral = 0;
-    this.rideBank = 0;
-    this.rideJumpHeight = 0;
-    this.rideJumpVel = 0;
-    this.rideJumpBuffer = 0;
-    this.rideDuck = 0;
-    this.rideDuckLatch = 0;
-    this.activeBranchSide = 0;
-    this.branchLocked = false;
-    this.wasBoosting = false;
-    this.wasInTunnel = false;
-    this.wasInWater = false;
-    this.currentBiome = 'meadow';
-    this.crashTimer = 0;
-    this.ui.setHazardPrompt(null);
-
-    const dailySpec = this.dailyClient.getOverview().spec;
-    this.endlessTrack.startNewExpedition(dailySpec.seed);
-    this.audio.resetRideAccumulators();
-    this.terrainCorridor.reset();
-    const seedNum = this.endlessTrack.getSeedNum();
-    this.terrainCorridor.syncChunks(this.endlessTrack.chunks, seedNum, 0);
-    this.currentMacroBiome = 'meadow';
-    this.currentBiomeWeights = evaluateBiomeWeightsAtDistance(0, seedNum);
-    this.setWorldMode('launching');
-    this.environment.setWaterBoatMode(false);
-
-    // Seat character flush into minecart body pivot and align along initial -Z heading
-    this.environment.train.cartBodyPivot.attach(this.character.group);
-    this.character.group.position.set(0, 1.78, -0.14);
-    this.character.group.rotation.set(0, Math.PI, 0);
-    this.character.setBoarding(false, 1);
-    this.character.setRiding(true);
-    this.thirdPersonCamera.setRiding(true);
-
-    const sample0 = this.endlessTrack.sampleAtDistance(0, 0);
-    const loco0 = this.endlessTrack.sampleAtDistance(4.35, 0);
-    this.environment.placeTrainTransform(
-      sample0.pos,
-      sample0.tangent,
-      sample0.right,
-      loco0.pos,
-      loco0.tangent,
-      loco0.right,
-      0,
-      0,
-      0,
-      false,
-      0,
-    );
-    this.character.setFacing(sample0.tangent);
-    this.thirdPersonCamera.alignBehind(sample0.tangent);
-
-    this.audio.playBoost();
-    this.thirdPersonCamera.addShake(0.16);
-    this.storyCountdownTimer = 0;
-    this.storyGoBannerTimer = 0;
-    this.ui.setStoryCountdown(null);
-    this.ui.setStoryKeyHud(null);
-    this.ui.syncCentralPlayButton('pause');
-    this.ui.setLocation(`Daily #${dailySpec.routeNumber} · ${profileSpec.label} · Emerald Meadow`);
-    this.ui.setRideContextHint(null);
-    this.ui.setStatus('');
-    document.body.classList.add('on-cart');
-  }
 
   public startStoryRide(level: number, resumeFromCheckpoint = false): void {
     if (
@@ -1301,7 +1134,6 @@ export class Game3D {
     this.audio.unlock();
     this.ui.closePanel();
     this.ui.closePlayMenu();
-    this.ui.closeDailyLaunchCard();
     this.ui.closeBuildDock();
     this.ui.hideCompletion();
     this.ui.hideCutsceneOverlay();
@@ -1514,10 +1346,6 @@ export class Game3D {
             this.cleanupRideToHomeBase();
             this.startStoryRide(spec.level, false);
           },
-          onReturnHome: () => {
-            this.ui.hideCompletion();
-            this.cleanupRideToHomeBase();
-          },
         },
       );
     }
@@ -1550,7 +1378,6 @@ export class Game3D {
     this.audio.unlock();
     this.ui.closePanel();
     this.ui.closePlayMenu();
-    this.ui.closeDailyLaunchCard();
     this.ui.closeBuildDock();
     this.ui.hideCompletion();
     this.ui.hideFernSpeech();
@@ -1706,21 +1533,21 @@ export class Game3D {
           this.ui.showStoryLevelComplete(summary, {
             onNextLevel: () => {
               this.cleanupRideToHomeBase();
-              if (summary.nextLevel !== null) {
-                this.startStoryRide(summary.nextLevel, false);
-              }
+              if (summary.nextLevel !== null) this.startStoryRide(summary.nextLevel, false);
             },
-            onReplayLevel: () => {
+            onFarmAndFeed: () => {
               this.cleanupRideToHomeBase();
-              this.startStoryRide(summary.level, false);
+              void this.refreshStoryFarm().then((state) => state && this.ui.showFarmAndFeed(state));
             },
-            onOpenStoryMap: () => {
+            onStartNewStory: () => {
               this.cleanupRideToHomeBase();
-              this.ui.openPanel('story');
-            },
-            onReturnHome: () => {
-              this.ui.hideCompletion();
-              this.cleanupRideToHomeBase();
+              void this.storyClient.restartStory().then((res) => {
+                if (this.disposed || !res?.ok) return;
+                this.expedition.reconcileServerStoryProgress(res.progress, true);
+                this.syncAccountState(this.expedition.account);
+                void this.refreshStoryFarm();
+                this.openStoryLevelCard();
+              });
             },
           });
         },
@@ -1800,73 +1627,13 @@ export class Game3D {
     this.showResultsScreen(summary);
   }
 
-  private showResultsScreen(summary: ExpeditionSummary): void {
+  private showResultsScreen(_summary: ExpeditionSummary): void {
     this.wasBoosting = false;
     this.wasInWater = false;
-    this.storyCountdownTimer = 0;
-    this.storyGoBannerTimer = 0;
-    this.ui.setStoryCountdown(null);
-    this.ui.setStoryKeyHud(null);
     this.ui.setRideContextHint(null);
-    this.ui.setHazardPrompt(null);
     document.body.classList.remove('boosting', 'on-cart');
-    this.audio.updateRoll(0, 0, false, false, false, { active: false, biome: 'home' });
-    this.thirdPersonCamera.setFovOffset(0);
-    this.environment.setWaterBoatMode(false);
-    this.ui.syncCentralPlayButton('hidden');
-
-    const overview = this.dailyClient.getOverview();
-    const spec = overview.spec;
-    const durationSec = this.expedition.getRunElapsedSec();
-    const activeProfile = this.expedition.account.settings.dailySpeedProfile;
-
-    const renderCard = (dailyResult: Awaited<ReturnType<DailyClient['submitDailyRun']>> | null) => {
-      if (this.expedition.state !== 'results') return;
-      const currentOverview = this.dailyClient.getOverview();
-      this.ui.showExpeditionResults(summary, dailyResult, currentOverview, {
-        onPlayAgain: () => {
-          this.ui.hideCompletion();
-          this.cleanupRideToHomeBase();
-          this.startEndlessRide();
-        },
-        onReturnHome: () => {
-          this.ui.hideCompletion();
-          this.cleanupRideToHomeBase();
-        },
-        onShareComment: () =>
-          this.dailyClient.shareComment({
-            dateKey: spec.dateKey,
-            distanceMeters: dailyResult?.validatedDistance ?? summary.distanceMeters,
-            score: dailyResult?.validatedScore ?? summary.score,
-            medal: dailyResult?.medal ?? 'none',
-            streak: dailyResult?.streak ?? currentOverview.streak,
-          }),
-        onSubscribeSubreddit: () => this.dailyClient.subscribeSubreddit(),
-      });
-    };
-
-    renderCard(null);
-    void this.dailyClient
-      .submitDailyRun({
-        runId: summary.runId,
-        dateKey: spec.dateKey,
-        seed: this.endlessTrack.getCurrentSeed() || spec.seed,
-        speedProfile: activeProfile,
-        distanceMeters: summary.distanceMeters,
-        durationSec,
-        goldCollected: summary.goldCollected,
-        diamondsCollected: summary.diamondsCollected,
-        shardsCollected: summary.shardsCollected,
-        treasuresCollected: summary.treasuresCollected,
-        maxCombo: summary.maxCombo,
-        waterSectionsCleared: summary.waterSectionsCleared,
-        endReason: summary.endReason,
-      })
-      .then((res) => {
-        if (!this.disposed && this.expedition.state === 'results') {
-          renderCard(res);
-        }
-      });
+    this.cleanupRideToHomeBase();
+    this.openStoryLevelCard();
   }
 
   private cleanupRideToHomeBase(): void {
@@ -1919,8 +1686,8 @@ export class Game3D {
     this.expedition.completeReturnToHome();
     this.syncAccountState(this.expedition.account);
     this.ui.syncCentralPlayButton('play');
-    this.ui.setLocation('Crystal Canyon · Home Base');
-    this.ui.setControlsHint('WASD to move • Shift to run • Space to jump • E to interact • ▶ Central Play Menu');
+    this.ui.setLocation('Redstone Rails · Rescue Fern');
+    this.ui.setControlsHint('Use the food bowl to care for Fern · Tap ▶ to continue');
     this.ui.setStatus('');
     this.interactCooldown = 0.4;
 
@@ -2454,6 +2221,8 @@ export class Game3D {
     const simDt = isPaused ? 0 : dt;
     this.elapsedTime += simDt;
     this.windTimeUniform.value = this.elapsedTime;
+    this.farmRefreshClock += simDt;
+    if (this.farmRefreshClock >= 30) { this.farmRefreshClock = 0; void this.refreshStoryFarm(); }
 
     this.environment.update(simDt);
     this.village.update(
@@ -2472,10 +2241,7 @@ export class Game3D {
       this.cutsceneRunner.update(dt);
     }
 
-    const canWalk =
-      this.expedition.state === 'home' ||
-      this.expedition.state === 'build' ||
-      this.expedition.state === 'farm';
+    const canWalk = false;
     const movingAllowed = canWalk && !this.ui.isPanelOpen();
 
     let rawX = 0;
@@ -2599,7 +2365,7 @@ export class Game3D {
         }
 
         if (interactable.data.type === 'cart') {
-          this.startEndlessRide();
+          this.openStoryLevelCard();
         } else {
           this.character.triggerInteract();
           const panelType = this.mapInteractableToPanel(interactable.data.type);
@@ -2611,8 +2377,7 @@ export class Game3D {
     }
 
     this.scene.updateMatrixWorld(true);
-    if (this.expedition.state === 'home') this.interaction.update(this.character.group.position);
-    else this.interaction.update(new THREE.Vector3(1e5, 1e5, 1e5));
+    this.interaction.update(new THREE.Vector3(1e5, 1e5, 1e5));
 
     const hovered = this.interaction.getHoveredId();
     if (hovered && !this.ui.isPanelOpen() && this.expedition.state === 'home') {
@@ -3011,10 +2776,7 @@ export class Game3D {
     document.body.classList.toggle('boosting', boosting);
 
     const targetSpeed = computeRideTargetSpeed({
-      profileId:
-        this.expedition.runMode === 'story'
-          ? 'story'
-          : this.expedition.account.settings.dailySpeedProfile,
+      profileId: 'story',
       storyLevel: this.expedition.activeStoryLevel,
       distanceMeters: this.rideDistance,
       boosting,
@@ -3345,10 +3107,6 @@ export class Game3D {
     this.disposed = true;
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);
-    if (this.cloudSyncTimer !== null) {
-      clearTimeout(this.cloudSyncTimer);
-      this.cloudSyncTimer = null;
-    }
     this.audio.dispose();
     this.terrainCorridor.dispose();
     this.endlessTrack.dispose();

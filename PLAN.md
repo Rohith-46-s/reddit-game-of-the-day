@@ -165,3 +165,14 @@
 - **Known limits**: No Playwright/Puppeteer/Chromium is installed, so before/after ride screenshots and the pixel check were not performed. Visual readability, 60 m ring visibility, and physical-device behavior remain unverified. Continue at the V1 gate before V2.
 
 
+
+
+## Current milestone — V2 Story-only flow
+
+- [x] Replaced the Daily splash with a Play/Continue story entry and made the Fern intro cutscene run whenever the game opens; Skip remains available.
+- [x] Reduced the in-game story destination to the current level card with level, key and hunger status plus Ride. Removed the client Daily launch/results/profile UI and paused ride exit/home actions.
+- [x] Added Farm and Feed from the food-bowl HUD and level-clear card, backed by the existing story farm endpoints; story progress and hunger status hydrate from the server. Daily routes and server-side story validation were left unchanged.
+- [x] Added the five approved settings, v6 save migration with `autoEat` defaulting off, level-complete rewards/credits and Start a new story action. Reddit post/menu copy now describes Fern’s rescue.
+- [x] V2 code gates pass: type-check, lint, 10 Node simulations, 35 Vitest tests and production build. Story-only menu and v5→v6 save migration have focused regression coverage.
+
+**Known limitations:** This environment has no browser automation package or Chromium executable, so story navigation, rendering and screenshot QA cannot be claimed. Physical-device and Reddit playtests remain outstanding. `dailySpeedProfile` is retained only for old-save parsing; `src/client/game3d/dailyClient.ts` has no active client import.

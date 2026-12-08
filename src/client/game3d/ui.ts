@@ -7,37 +7,21 @@ import {
   UPGRADE_CATALOG,
   UpgradeKey,
   computeCropProgress,
+  getCropDefinition,
   getBuildingDefinition,
   getBuildingUpgradeCost,
   getUpgradeCost,
 } from './economy';
-import type {
-  DailyCommentResponse,
-  DailyOverviewResponse,
-  DailySubmitResponse,
-  SubscribeSubredditResponse,
-} from '../../shared/api';
+import type { StoryFarmStateResponse, StoryPlantRequest } from '../../shared/api';
+import type { QualityTier } from './quality';
+import { CROP_MEAL_HOURS, GRACE_WINDOW_HOURS, HUNGRY_THRESHOLD_HOURS, MAX_FED_HOURS, MERCY_MEALS_PER_RUN } from '../../shared/story/farmRules';
 import {
-  DAILY_TARGETS,
-  computeDailyMedal,
-  formatMedalLabel,
-  getDailyChallengeSpec,
-} from '../../shared/daily';
-import {
-  DAILY_SPEED_PROFILE_IDS,
-  SPEED_PROFILES,
-  type DailySpeedProfileId,
-} from '../../shared/speedProfile';
-import {
-  STORY_LEVELS,
   getStoryLevelSpec,
 } from '../../shared/story/levels';
 import {
   STORY_SCRIPT,
-  getMenuFernLine,
 } from './story/storyText';
 import {
-  ExpeditionSummary,
   PersistentStorage,
   RideRunStats,
   type RunMode,
@@ -46,6 +30,20 @@ import {
 import { PlacedBuildingSave, PlayerSettingsSave, SaveAccountData } from './storage';
 
 export type PanelType = 'mission' | 'workshop' | 'storage' | 'shop' | 'collections' | 'farm' | 'settings' | 'story';
+
+export const PLAY_MENU_ITEMS = [
+  { id: 'resume', label: 'Resume', rideOnly: true },
+  { id: 'restart', label: 'Restart from last key', rideOnly: true },
+  { id: 'settings', label: 'Settings', rideOnly: false },
+] as const;
+
+export const SETTINGS_ITEMS = [
+  'Sound',
+  'Colour-blind assist',
+  'Graphics quality',
+  'Auto-eat',
+  'Show the house rule again',
+] as const;
 
 export interface Mission {
   id: string;
@@ -66,28 +64,29 @@ export interface RideControlCallbacks {
 
 export interface PlayMenuCallbacks {
   onOpenMenu: () => void;
-  onStartRide: () => void;
-  onOpenStoryMap: () => void;
   onResumeRide: () => void;
-  onPauseRide: () => void;
-  onExitRideToHome: () => void;
-  onGoHome: () => void;
-  onEnterBuild: () => void;
-  onEnterFarm: () => void;
-  onOpenShop: () => void;
-  onOpenCollections: () => void;
+  onRestartFromLastKey: () => void;
   onOpenSettings: () => void;
 }
 
 export interface StoryCallbacks {
   onPlayLevel: (level: number, resumeCheckpoint: boolean) => void;
-  onReplayIntro?: () => void;
 }
 
 export interface SettingsCallbacks {
   onUpdateSettings: (patch: Partial<PlayerSettingsSave>) => void;
-  onResetTutorialPrompts: () => void;
-  onReplayIntro?: () => void;
+  onSetQuality: (tier: QualityTier) => void;
+  onShowHouseRule: () => void;
+  onCloseSettings: (returnToStory: boolean) => void;
+}
+
+export interface StoryFarmCallbacks {
+  onOpen: () => void;
+  onPlant: (request: StoryPlantRequest) => void;
+  onWater: (plotId: number) => void;
+  onHarvest: (plotId: number) => void;
+  onEat: (cropId: CropId) => void;
+  onClose: () => void;
 }
 
 export interface BuildCallbacks {
@@ -198,10 +197,9 @@ export class UI {
   private lastDiamonds = -1;
   private readonly floatingPool: FloatingRewardEntry[] = [];
 
-  // Central Play Button & Menu + Daily Onboarding + Results + M1 Hazard Prompts
+  // Story entry, pause menu and ride hazard prompts
   private sideRideBtn!: HTMLButtonElement;
   private playMenuEl!: HTMLElement;
-  private dailyLaunchEl!: HTMLElement;
   private rideContextHintEl!: HTMLElement;
   private hazardPromptEl!: HTMLElement;
   private hazardPromptIconEl!: HTMLElement;
@@ -213,6 +211,14 @@ export class UI {
   private storyHudTargetEl!: HTMLElement;
   private storyHudSlotEls: HTMLElement[] = [];
   private storyHudLastCount = -1;
+  private hungerHudEl!: HTMLElement;
+  private hungerHudLabelEl!: HTMLElement;
+  private hungerHudFillEl!: HTMLElement;
+  private hungerHudButton!: HTMLButtonElement;
+  private currentFarmState: StoryFarmStateResponse | null = null;
+  private storyFarmCallbacks: StoryFarmCallbacks | null = null;
+  private farmAndFeedEl!: HTMLElement;
+  private graphicsQuality: QualityTier = 'medium';
   private storyCountdownEl!: HTMLElement;
   private storyCountdownBadgeEl!: HTMLElement;
   private cutsceneOverlayEl!: HTMLElement;
@@ -249,8 +255,8 @@ export class UI {
   private shopCallbacks: ShopCallbacks | null = null;
   private settingsCallbacks: SettingsCallbacks | null = null;
   private storyCallbacks: StoryCallbacks | null = null;
-  private returnHome: (() => void) | null = null;
   private menuInRide = false;
+  private settingsReturnToStory = false;
 
   constructor() {
     this.container = document.getElementById('app')!;
@@ -267,7 +273,6 @@ export class UI {
     this.buildMobileRideControls();
     this.buildSideRideButton();
     this.buildPlayMenu();
-    this.buildDailyLaunchCard();
     this.buildRideContextHint();
     this.buildBuildDock();
     this.buildFarmPanel();
@@ -275,6 +280,7 @@ export class UI {
     this.buildCollectionsPanel();
     this.buildSettingsPanel();
     this.buildStoryPanel();
+    this.buildFarmAndFeed();
     this.buildMissionPanel();
     this.buildWorkshopPanel();
     this.buildStoragePanel();
@@ -324,6 +330,15 @@ export class UI {
 
   public setSettingsCallbacks(callbacks: SettingsCallbacks): void {
     this.settingsCallbacks = callbacks;
+  }
+
+  public setGraphicsQuality(tier: QualityTier): void {
+    this.graphicsQuality = tier;
+    if (this.activePanel === 'settings' && this.cachedAccount) this.renderSettingsPanel(this.cachedAccount);
+  }
+
+  public setStoryFarmCallbacks(callbacks: StoryFarmCallbacks): void {
+    this.storyFarmCallbacks = callbacks;
   }
 
   public setStoryCallbacks(callbacks: StoryCallbacks): void {
@@ -432,9 +447,29 @@ export class UI {
     this.storyHudTargetEl.className = 'story-hud-target';
     this.storyKeyHudEl.append(this.storyHudTitleEl, this.storyHudSlotsEl, this.storyHudTargetEl);
 
+    this.hungerHudEl = document.createElement('div');
+    this.hungerHudEl.id = 'story-hunger-hud';
+    this.hungerHudLabelEl = document.createElement('span');
+    this.hungerHudLabelEl.className = 'story-hunger-label';
+    this.hungerHudLabelEl.textContent = 'FERN · HUNGER';
+    const hungerTrack = document.createElement('div');
+    hungerTrack.className = 'story-hunger-track';
+    this.hungerHudFillEl = document.createElement('div');
+    this.hungerHudFillEl.className = 'story-hunger-fill';
+    hungerTrack.appendChild(this.hungerHudFillEl);
+    this.hungerHudButton = document.createElement('button');
+    this.hungerHudButton.type = 'button';
+    this.hungerHudButton.className = 'story-food-bowl';
+    this.hungerHudButton.textContent = '🥣';
+    this.hungerHudButton.title = 'Farm and Feed Fern';
+    this.hungerHudButton.setAttribute('aria-label', 'Farm and Feed Fern');
+    this.hungerHudButton.addEventListener('click', () => this.openFarmAndFeed());
+    this.hungerHudEl.append(this.hungerHudLabelEl, hungerTrack, this.hungerHudButton);
+    this.hungerHudEl.hidden = true;
+
     const topContainer = document.createElement('div');
     topContainer.style.cssText = 'display:flex; flex-direction:column;';
-    topContainer.append(hud, this.storyKeyHudEl, this.branchBanner);
+    topContainer.append(this.hungerHudEl, hud, this.storyKeyHudEl, this.branchBanner);
     overlay.insertBefore(topContainer, overlay.firstChild);
   }
 
@@ -477,6 +512,34 @@ export class UI {
     this.toastEl.style.color = tone === 'ok' ? '#ecfdf5' : '#fee2e2';
     this.toastEl.classList.add('visible');
     this.toastTimer = 2.6;
+  }
+
+  public showHouseRule(): void {
+    const overlay = document.createElement('div');
+    overlay.className = 'modal-overlay open';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-label', 'Fern house rule');
+    const card = document.createElement('section');
+    card.className = 'modal-card';
+    const title = document.createElement('h2');
+    title.className = 'modal-title';
+    title.textContent = 'FERN’S HOUSE RULE';
+    const copy = document.createElement('p');
+    copy.className = 'farm-feed-status';
+    copy.textContent = `Meals extend Fern’s timer up to ${MAX_FED_HOURS} hours. Hungry status begins with ${HUNGRY_THRESHOLD_HOURS} hours left. At zero, Fern enters a ${GRACE_WINDOW_HOURS}-hour grace period; after that, the server restarts the story at Level 0. Fern can use ${MERCY_MEALS_PER_RUN} mercy meal during a run.`;
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'daily-primary-btn';
+    close.textContent = 'Back to the story';
+    const dismiss = () => overlay.remove();
+    close.onclick = dismiss;
+    overlay.addEventListener('click', (event) => {
+      if (event.target === overlay) dismiss();
+    });
+    card.append(title, copy, close);
+    overlay.appendChild(card);
+    this.container.appendChild(overlay);
   }
 
   private buildMobileRideControls(): void {
@@ -609,7 +672,7 @@ export class UI {
     header.className = 'play-menu-header';
     const title = document.createElement('h2');
     title.className = 'play-menu-title';
-    title.textContent = inRide ? 'EXPEDITION PAUSED' : 'CENTRAL PLAY MENU';
+    title.textContent = inRide ? 'RIDE PAUSED' : 'REDSTONE RAILS';
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.className = 'menu-close-btn';
@@ -619,10 +682,6 @@ export class UI {
       else this.closePlayMenu();
     };
     header.append(title, closeBtn);
-
-    const balances = document.createElement('div');
-    balances.className = 'play-menu-balances';
-    balances.innerHTML = `<span style="color:#fde68a;">⬡ ${account.totalGold} Gold</span><span style="color:#67e8f9;">◆ ${account.totalDiamonds} Diamonds</span>`;
 
     const list = document.createElement('div');
     list.className = 'play-menu-list';
@@ -641,56 +700,17 @@ export class UI {
       list.appendChild(b);
     };
 
-    if (inRide) {
-      addOption('RESUME RIDE', 'Continue', 'primary', () => {
+    for (const item of PLAY_MENU_ITEMS) {
+      if (item.rideOnly && !inRide) continue;
+      addOption(item.label.toUpperCase(), '', item.id === 'resume' ? 'primary' : '', () => {
         this.closePlayMenu();
-        this.menuCallbacks?.onResumeRide();
-      });
-      addOption('PAUSE RIDE', 'Stay Paused', '', () => {
-        this.menuCallbacks?.onPauseRide();
-      });
-      addOption('EXIT RIDE AND RETURN HOME', 'Keep Loot', 'danger', () => {
-        this.closePlayMenu();
-        this.menuCallbacks?.onExitRideToHome();
-      });
-    } else {
-      addOption('START DAILY RIDE', 'Daily Seed', 'primary', () => {
-        this.closePlayMenu();
-        this.menuCallbacks?.onStartRide();
-      });
-      const storyLv = account.story.currentLevel;
-      const storySpec = getStoryLevelSpec(storyLv);
-      addOption('STORY MODE', `Lv ${storyLv} · ${storySpec.name}`, '', () => {
-        this.closePlayMenu();
-        this.menuCallbacks?.onOpenStoryMap();
-      });
-      addOption('HOME / BASE', 'Walk Around', '', () => {
-        this.closePlayMenu();
-        this.menuCallbacks?.onGoHome();
-      });
-      addOption('BUILD HOME', `${account.buildings.length} Built`, '', () => {
-        this.closePlayMenu();
-        this.menuCallbacks?.onEnterBuild();
-      });
-      addOption('FARM', `${account.farmUpgrades.unlockedPlots} Plots`, '', () => {
-        this.closePlayMenu();
-        this.menuCallbacks?.onEnterFarm();
-      });
-      addOption('SHOP / UPGRADES', 'Cart & Gear', '', () => {
-        this.closePlayMenu();
-        this.menuCallbacks?.onOpenShop();
-      });
-      addOption('COLLECTIONS / INVENTORY', 'Records & Vault', '', () => {
-        this.closePlayMenu();
-        this.menuCallbacks?.onOpenCollections();
-      });
-      addOption('SETTINGS', SPEED_PROFILES[account.settings.dailySpeedProfile].label, '', () => {
-        this.closePlayMenu();
-        this.menuCallbacks?.onOpenSettings();
+        if (item.id === 'resume') this.menuCallbacks?.onResumeRide();
+        else if (item.id === 'restart') this.menuCallbacks?.onRestartFromLastKey();
+        else this.menuCallbacks?.onOpenSettings();
       });
     }
 
-    card.append(header, balances, list);
+    card.append(header, list);
     this.playMenuEl.appendChild(card);
     this.playMenuEl.classList.add('open');
   }
@@ -1234,123 +1254,30 @@ export class UI {
     const panel = this.panels.get('settings');
     if (!panel) return;
     panel.replaceChildren();
-
-    const card = document.createElement('div');
-    card.className = 'modal-card';
-    card.style.borderColor = '#f59e0b';
-
-    const header = document.createElement('div');
-    header.className = 'modal-header';
-    const title = document.createElement('h2');
-    title.className = 'modal-title';
-    title.style.color = '#fde68a';
-    title.textContent = 'GAME SETTINGS';
-    const closeBtn = document.createElement('button');
-    closeBtn.type = 'button';
-    closeBtn.className = 'menu-close-btn';
-    closeBtn.textContent = '✕';
-    closeBtn.onclick = () => this.closePanel();
-    header.append(title, closeBtn);
-
-    const list = document.createElement('div');
-    list.className = 'settings-list';
-
-    // 1. Daily Speed Profile
-    const profBox = document.createElement('div');
-    profBox.className = 'settings-row';
-    profBox.style.flexDirection = 'column';
-    profBox.style.alignItems = 'stretch';
-    const profInfo = document.createElement('div');
-    profInfo.className = 'settings-row-info';
-    profInfo.innerHTML = `<div class="settings-row-title">Daily Speed Profile</div><div class="settings-row-desc">Each speed tier keeps its own Daily leaderboard</div>`;
-    const pills = document.createElement('div');
-    pills.className = 'daily-profile-pills';
-    for (const pid of DAILY_SPEED_PROFILE_IDS) {
-      const spec = SPEED_PROFILES[pid];
-      const pill = document.createElement('button');
-      pill.type = 'button';
-      pill.className = `daily-profile-pill ${account.settings.dailySpeedProfile === pid ? 'active' : ''}`;
-      pill.innerHTML = `<span>${spec.label.replace('Daily ', '')}</span><span class="daily-profile-sub">${spec.startSpeed}–${spec.capSpeed} m/s</span>`;
-      pill.onclick = () => {
-        this.settingsCallbacks?.onUpdateSettings({ dailySpeedProfile: pid });
-      };
-      pills.appendChild(pill);
-    }
-    profBox.append(profInfo, pills);
-
-    // 2. Sound toggle
-    const soundRow = document.createElement('div');
-    soundRow.className = 'settings-row';
-    const soundInfo = document.createElement('div');
-    soundInfo.className = 'settings-row-info';
-    soundInfo.innerHTML = `<div class="settings-row-title">Sound Effects & Telegraph Chimes</div><div class="settings-row-desc">Audio warning ticks, pickups, and coaster roll</div>`;
-    const soundBtn = document.createElement('button');
-    soundBtn.type = 'button';
-    soundBtn.className = `dock-btn ${account.settings.soundEnabled ? 'active' : ''}`;
-    soundBtn.textContent = account.settings.soundEnabled ? 'Sound: ON' : 'Sound: OFF';
-    soundBtn.onclick = () => {
-      this.settingsCallbacks?.onUpdateSettings({ soundEnabled: !account.settings.soundEnabled });
-    };
-    soundRow.append(soundInfo, soundBtn);
-
-    // 3. Colour-blind assist toggle
-    const cbRow = document.createElement('div');
-    cbRow.className = 'settings-row';
-    const cbInfo = document.createElement('div');
-    cbInfo.className = 'settings-row-info';
-    cbInfo.innerHTML = `<div class="settings-row-title">Colour-Blind Assist</div><div class="settings-row-desc">Show JUMP / DUCK / STEER text badges on track markers</div>`;
-    const cbBtn = document.createElement('button');
-    cbBtn.type = 'button';
-    cbBtn.className = `dock-btn ${account.settings.colorBlindAssist ? 'active' : ''}`;
-    cbBtn.textContent = account.settings.colorBlindAssist ? 'Assist: ON' : 'Assist: OFF';
-    cbBtn.onclick = () => {
-      this.settingsCallbacks?.onUpdateSettings({ colorBlindAssist: !account.settings.colorBlindAssist });
-    };
-    cbRow.append(cbInfo, cbBtn);
-
-    // 4. Reset HUD tutorial prompts (first 3 clears per action)
-    const tutRow = document.createElement('div');
-    tutRow.className = 'settings-row';
-    const tutInfo = document.createElement('div');
-    tutInfo.className = 'settings-row-info';
-    tutInfo.innerHTML = `<div class="settings-row-title">HUD Prompt Reminders</div><div class="settings-row-desc">Prompts fade after 3 clears per action (${account.tutorialClears.JUMP}/3 Jump · ${account.tutorialClears.DUCK}/3 Duck · ${account.tutorialClears.STEER}/3 Steer)</div>`;
-    const tutBtn = document.createElement('button');
-    tutBtn.type = 'button';
-    tutBtn.className = 'dock-btn';
-    tutBtn.textContent = 'Show Again';
-    tutBtn.onclick = () => {
-      this.settingsCallbacks?.onResetTutorialPrompts();
-    };
-    tutRow.append(tutInfo, tutBtn);
-
-    // 5. Replay Story Intro
-    const introRow = document.createElement('div');
-    introRow.className = 'settings-row';
-    const introInfo = document.createElement('div');
-    introInfo.className = 'settings-row-info';
-    introInfo.innerHTML = `<div class="settings-row-title">Story Mode Intro Cutscene</div><div class="settings-row-desc">Watch the Rail Baron &amp; Fern opening sequence again anytime</div>`;
-    const introBtn = document.createElement('button');
-    introBtn.type = 'button';
-    introBtn.className = 'dock-btn';
-    introBtn.textContent = 'Replay Intro';
-    introBtn.onclick = () => {
-      this.closePanel();
-      this.settingsCallbacks?.onReplayIntro?.();
-    };
-    introRow.append(introInfo, introBtn);
-
-    list.append(profBox, soundRow, cbRow, tutRow, introRow);
-    card.append(header, list);
-    panel.appendChild(card);
+    const card = document.createElement('div'); card.className = 'modal-card';
+    const header = document.createElement('div'); header.className = 'modal-header';
+    const title = document.createElement('h2'); title.className = 'modal-title'; title.textContent = 'SETTINGS';
+    const close = document.createElement('button'); close.type = 'button'; close.className = 'menu-close-btn'; close.textContent = '✕'; close.onclick = () => { const returnToStory = this.settingsReturnToStory; this.settingsReturnToStory = false; this.closePanel(); this.settingsCallbacks?.onCloseSettings(returnToStory); }; header.append(title, close);
+    const list = document.createElement('div'); list.className = 'settings-list';
+    const row = (label: string, description: string, button: HTMLButtonElement) => { const el = document.createElement('div'); el.className = 'settings-row'; const info = document.createElement('div'); info.className = 'settings-row-info'; const name = document.createElement('div'); name.className = 'settings-row-title'; name.textContent = label; const desc = document.createElement('div'); desc.className = 'settings-row-desc'; desc.textContent = description; info.append(name, desc); el.append(info, button); return el; };
+    const toggle = (value: boolean, update: () => void) => { const b = document.createElement('button'); b.type = 'button'; b.className = `dock-btn ${value ? 'active' : ''}`; b.textContent = value ? 'On' : 'Off'; b.onclick = update; return b; };
+    list.append(row(SETTINGS_ITEMS[0], 'Music, warnings and ride effects', toggle(account.settings.soundEnabled, () => this.settingsCallbacks?.onUpdateSettings({ soundEnabled: !account.settings.soundEnabled }))));
+    list.append(row(SETTINGS_ITEMS[1], 'Add action labels to track hazards', toggle(account.settings.colorBlindAssist, () => this.settingsCallbacks?.onUpdateSettings({ colorBlindAssist: !account.settings.colorBlindAssist }))));
+    const quality = document.createElement('div'); quality.className = 'settings-row'; quality.style.flexDirection = 'column'; quality.style.alignItems = 'stretch';
+    const qualityName = document.createElement('div'); qualityName.className = 'settings-row-title'; qualityName.textContent = SETTINGS_ITEMS[2];
+    const qualityChoices = document.createElement('div'); qualityChoices.className = 'daily-profile-pills';
+    for (const tier of ['low', 'medium', 'high'] as const) { const b = document.createElement('button'); b.type = 'button'; b.className = `daily-profile-pill ${this.graphicsQuality === tier ? 'active' : ''}`; b.textContent = tier.charAt(0).toUpperCase() + tier.slice(1); b.onclick = () => this.settingsCallbacks?.onSetQuality(tier); qualityChoices.appendChild(b); }
+    quality.append(qualityName, qualityChoices); list.appendChild(quality);
+    list.append(row(SETTINGS_ITEMS[3], 'Automatically eat available crops when Fern needs food', toggle(account.settings.autoEat, () => this.settingsCallbacks?.onUpdateSettings({ autoEat: !account.settings.autoEat }))));
+    const houseRule = document.createElement('button'); houseRule.type = 'button'; houseRule.className = 'dock-btn'; houseRule.textContent = 'Show'; houseRule.onclick = () => this.settingsCallbacks?.onShowHouseRule();
+    list.appendChild(row(SETTINGS_ITEMS[4], 'Review how Fern’s hunger and rescue work', houseRule));
+    card.append(header, list); panel.appendChild(card);
   }
 
   private buildStoryPanel(): void {
     const overlay = document.createElement('div');
     overlay.id = 'panel-story';
     overlay.className = 'modal-overlay';
-    overlay.addEventListener('click', (e) => {
-      if (e.target === overlay) this.closePanel();
-    });
     this.container.appendChild(overlay);
     this.panels.set('story', overlay);
   }
@@ -1360,131 +1287,22 @@ export class UI {
     const panel = this.panels.get('story');
     if (!panel) return;
     panel.replaceChildren();
-
-    const card = document.createElement('div');
-    card.className = 'modal-card';
-    card.style.borderColor = '#fbbf24';
-
-    const header = document.createElement('div');
-    header.className = 'modal-header';
-    const title = document.createElement('h2');
-    title.className = 'modal-title';
-    title.style.color = '#fde68a';
-    title.textContent = 'STORY MODE · RESCUE FERN';
-    const closeBtn = document.createElement('button');
-    closeBtn.type = 'button';
-    closeBtn.className = 'menu-close-btn';
-    closeBtn.textContent = '✕';
-    closeBtn.onclick = () => this.closePanel();
-    header.append(title, closeBtn);
-
-    const sub = document.createElement('div');
-    sub.style.cssText = 'font-size:12px;color:#94a3b8;line-height:1.4;';
-    sub.textContent =
-      'Collect every prison key along each seeded line to unlock the Baron’s gate. Collecting a key saves your checkpoint on crash!';
-
-    const { story } = account;
-    const fernQuote = document.createElement('div');
-    fernQuote.className = 'story-fern-quote';
-    const fernLine = getMenuFernLine({
-      highestUnlockedLevel: story.highestUnlockedLevel,
-      currentLevel: story.currentLevel,
-      collectedKeysCount: story.collectedKeyIndices.length,
-      freeRideUnlocked: story.freeRideUnlocked,
-    });
-    fernQuote.innerHTML = `<strong style="color:#fdba74;white-space:nowrap;">FERN</strong><span>“${fernLine}”</span>`;
-
-    const replayRow = document.createElement('div');
-    replayRow.style.cssText = 'display:flex;justify-content:flex-end;';
-    const replayIntroBtn = document.createElement('button');
-    replayIntroBtn.type = 'button';
-    replayIntroBtn.className = 'dock-btn';
-    replayIntroBtn.textContent = 'Replay Story Intro';
-    replayIntroBtn.onclick = () => {
-      this.closePanel();
-      this.storyCallbacks?.onReplayIntro?.();
-    };
-    replayRow.appendChild(replayIntroBtn);
-
-    const list = document.createElement('div');
-    list.className = 'story-level-list';
-    for (const spec of STORY_LEVELS) {
-      const unlocked = spec.level <= story.highestUnlockedLevel;
-      const completed = story.completedLevels.includes(spec.level);
-      const bestDist = story.bestDistancePerLevel[spec.level] ?? 0;
-      const hasCheckpoint =
-        unlocked &&
-        story.currentLevel === spec.level &&
-        story.collectedKeyIndices.length > 0 &&
-        story.checkpointDistanceMeters > 0;
-
-      const row = document.createElement('div');
-      row.className = `story-level-card ${completed ? 'completed' : ''} ${!unlocked ? 'locked' : ''}`;
-
-      const head = document.createElement('div');
-      head.className = 'story-level-head';
-      const nameEl = document.createElement('div');
-      nameEl.className = 'story-level-name';
-      nameEl.textContent = `Level ${spec.level} · ${spec.name}`;
-      const badge = document.createElement('span');
-      badge.style.cssText = `font-size:11px;font-weight:800;color:${completed ? '#6ee7b7' : unlocked ? '#fde68a' : '#64748b'};`;
-      badge.textContent = completed ? '✓ CLEARED' : unlocked ? 'UNLOCKED' : '🔒 LOCKED';
-      head.append(nameEl, badge);
-
-      const meta = document.createElement('div');
-      meta.className = 'story-level-meta';
-      const keysText = spec.keysRequired === 0 ? 'Training Stretch' : `${spec.keysRequired} Keys`;
-      meta.textContent = `${spec.biomeLabel} · ${keysText} · Gate ${spec.gateDistanceMeters.toLocaleString()} m · Cap ${spec.speedCap} m/s${bestDist > 0 ? ` · Best ${bestDist} m` : ''}`;
-
-      const actions = document.createElement('div');
-      actions.className = 'story-level-actions';
-
-      if (unlocked) {
-        if (hasCheckpoint) {
-          const resumeBtn = document.createElement('button');
-          resumeBtn.type = 'button';
-          resumeBtn.className = 'dock-btn accent';
-          resumeBtn.textContent = `Resume (${story.collectedKeyIndices.length}/${spec.keysRequired} Keys · ${story.checkpointDistanceMeters} m)`;
-          resumeBtn.onclick = () => {
-            this.closePanel();
-            this.storyCallbacks?.onPlayLevel(spec.level, true);
-          };
-
-          const freshBtn = document.createElement('button');
-          freshBtn.type = 'button';
-          freshBtn.className = 'dock-btn';
-          freshBtn.textContent = 'Start Fresh';
-          freshBtn.onclick = () => {
-            this.closePanel();
-            this.storyCallbacks?.onPlayLevel(spec.level, false);
-          };
-          actions.append(resumeBtn, freshBtn);
-        } else {
-          const playBtn = document.createElement('button');
-          playBtn.type = 'button';
-          playBtn.className = 'dock-btn accent';
-          playBtn.textContent = completed ? 'Replay Chapter' : `Play Level ${spec.level}`;
-          playBtn.onclick = () => {
-            this.closePanel();
-            this.storyCallbacks?.onPlayLevel(spec.level, false);
-          };
-          actions.appendChild(playBtn);
-        }
-      } else {
-        const lockedBtn = document.createElement('button');
-        lockedBtn.type = 'button';
-        lockedBtn.className = 'dock-btn';
-        lockedBtn.disabled = true;
-        lockedBtn.textContent = `Clear Level ${spec.level - 1} to Unlock`;
-        actions.appendChild(lockedBtn);
-      }
-
-      row.append(head, meta, actions);
-      list.appendChild(row);
-    }
-
-    card.append(header, sub, fernQuote, replayRow, list);
-    panel.appendChild(card);
+    const card = document.createElement('div'); card.className = 'modal-card';
+    const header = document.createElement('div'); header.className = 'modal-header';
+    const title = document.createElement('h2'); title.className = 'modal-title'; title.textContent = 'RESCUE FERN';
+    header.append(title);
+    const sub = document.createElement('p'); sub.textContent = 'Collect every key on the line to unlock the prison gate. A collected key saves your checkpoint.';
+    const spec = getStoryLevelSpec(account.story.currentLevel);
+    const level = document.createElement('div'); level.className = 'story-level-card';
+    const name = document.createElement('h3'); name.textContent = `Level ${spec.level} · ${spec.name}`;
+    const keys = document.createElement('p'); keys.textContent = `${account.story.collectedKeyIndices.length} / ${spec.keysRequired} keys`;
+    const hunger = document.createElement('p'); hunger.textContent = this.currentFarmState?.ok ? `Fern: ${this.currentFarmState.hungerState} · ${this.currentFarmState.remainingHours.toFixed(1)} hours fed` : 'Fern’s food status is loading';
+    level.append(name, keys, hunger);
+    const actions = document.createElement('div'); actions.className = 'story-level-actions';
+    const ride = document.createElement('button'); ride.type = 'button'; ride.className = 'dock-btn accent'; ride.textContent = 'Ride';
+    ride.onclick = () => { this.closePanel(); this.storyCallbacks?.onPlayLevel(spec.level, account.story.checkpointDistanceMeters > 0); };
+    const settings = document.createElement('button'); settings.type = 'button'; settings.className = 'dock-btn'; settings.textContent = 'Settings'; settings.onclick = () => this.openPanel('settings');
+    actions.append(ride, settings); card.append(header, sub, level, actions); panel.appendChild(card);
   }
 
   public syncAccountSummaries(
@@ -1527,6 +1345,169 @@ export class UI {
     this.muteBtn.textContent = muted ? '🔇' : '🔊';
   }
 
+  private buildFarmAndFeed(): void {
+    this.farmAndFeedEl = document.createElement('div');
+    this.farmAndFeedEl.id = 'farm-and-feed';
+    this.farmAndFeedEl.className = 'modal-overlay';
+    this.container.appendChild(this.farmAndFeedEl);
+  }
+
+  public setStoryFarmState(state: StoryFarmStateResponse | null): void {
+    this.currentFarmState = state;
+    this.hungerHudEl.hidden = !state;
+    if (!state?.ok) {
+      this.hungerHudLabelEl.textContent = 'FERN · HUNGER STATUS UNAVAILABLE';
+      this.hungerHudFillEl.style.width = '0%';
+      this.hungerHudFillEl.dataset.state = 'unavailable';
+      return;
+    }
+    const remaining = Math.max(0, state.remainingHours);
+    const status = state.hungerState.toUpperCase();
+    const timeLabel = state.hungerState === 'starving' ? 'GRACE PERIOD' : `${remaining.toFixed(1)} h`;
+    this.hungerHudLabelEl.textContent = `FERN · ${status} · ${timeLabel}`;
+    this.hungerHudFillEl.style.width = `${Math.max(0, Math.min(100, (remaining / 48) * 100))}%`;
+    this.hungerHudFillEl.dataset.state = state.hungerState;
+    if (this.farmAndFeedEl?.classList.contains('open')) this.renderFarmAndFeed(state);
+  }
+
+  private openFarmAndFeed(): void {
+    this.storyFarmCallbacks?.onOpen();
+  }
+
+  public showFarmAndFeed(state: StoryFarmStateResponse): void {
+    this.currentFarmState = state;
+    this.updateHungerHudFromState(state);
+    this.renderFarmAndFeed(state);
+    this.farmAndFeedEl.classList.add('open');
+  }
+
+  public showStarvationDeath(onContinue: () => void): void {
+    const overlay = document.createElement('div'); overlay.className = 'modal-overlay open'; overlay.style.zIndex = '100';
+    const card = document.createElement('section'); card.className = 'modal-card';
+    const title = document.createElement('h2'); title.className = 'modal-title'; title.textContent = 'FERN NEEDS RESCUING';
+    const copy = document.createElement('p'); copy.className = 'farm-feed-status'; copy.textContent = 'Fern’s grace period ended. Your story has restarted at Level 0.';
+    const button = document.createElement('button'); button.type = 'button'; button.className = 'daily-primary-btn'; button.textContent = 'Continue at Level 0';
+    button.onclick = () => { overlay.remove(); onContinue(); };
+    card.append(title, copy, button); overlay.appendChild(card); this.container.appendChild(overlay);
+  }
+
+  public closeFarmAndFeed(): void {
+    this.farmAndFeedEl?.classList.remove('open');
+    this.storyFarmCallbacks?.onClose();
+  }
+
+  private updateHungerHudFromState(state: StoryFarmStateResponse): void {
+    if (!state.ok) return;
+    const remaining = Math.max(0, state.remainingHours);
+    const timeLabel = state.hungerState === 'starving' ? 'GRACE PERIOD' : `${remaining.toFixed(1)} h`;
+    this.hungerHudLabelEl.textContent = `FERN · ${state.hungerState.toUpperCase()} · ${timeLabel}`;
+    this.hungerHudFillEl.style.width = `${Math.max(0, Math.min(100, (remaining / 48) * 100))}%`;
+    this.hungerHudFillEl.dataset.state = state.hungerState;
+  }
+
+  private renderFarmAndFeed(state: StoryFarmStateResponse): void {
+    this.farmAndFeedEl.replaceChildren();
+    const card = document.createElement('section');
+    card.className = 'modal-card farm-feed-card';
+    const header = document.createElement('header');
+    header.className = 'modal-header';
+    const title = document.createElement('h2');
+    title.className = 'modal-title';
+    title.textContent = 'FARM AND FEED FERN';
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'menu-close-btn';
+    close.textContent = '✕';
+    close.setAttribute('aria-label', 'Close Farm and Feed');
+    close.onclick = () => this.closeFarmAndFeed();
+    header.append(title, close);
+
+    const status = document.createElement('p');
+    status.className = 'farm-feed-status';
+    status.textContent =
+      state.hungerState === 'starving'
+        ? 'Fern is in the six-hour grace window. Feed her now.'
+        : state.hungerState === 'hungry'
+          ? 'Fern is getting hungry. A meal adds crop-specific hours.'
+          : state.hungerState === 'dead'
+            ? 'The server is restarting the story at Level 0.'
+            : `Fern is fed for about ${Math.max(0, state.remainingHours).toFixed(1)} more hours.`;
+
+    const pantry = document.createElement('div');
+    pantry.className = 'farm-feed-pantry';
+    const pantryTitle = document.createElement('h3');
+    pantryTitle.textContent = 'Pantry';
+    pantry.appendChild(pantryTitle);
+    for (const crop of CROP_CATALOG) {
+      const row = document.createElement('div');
+      row.className = 'farm-feed-food-row';
+      const name = document.createElement('span');
+      name.textContent = `${crop.name} · ${state.pantry[crop.id] ?? 0} · +${CROP_MEAL_HOURS[crop.id]} h`;
+      const eat = document.createElement('button');
+      eat.type = 'button';
+      eat.className = 'daily-primary-btn';
+      eat.textContent = 'Feed Fern';
+      eat.disabled = (state.pantry[crop.id] ?? 0) < 1;
+      eat.onclick = () => this.storyFarmCallbacks?.onEat(crop.id);
+      row.append(name, eat);
+      pantry.appendChild(row);
+    }
+
+    const farm = document.createElement('div');
+    farm.className = 'farm-feed-plots';
+    const farmTitle = document.createElement('h3');
+    farmTitle.textContent = 'Farm plots';
+    farm.appendChild(farmTitle);
+    for (const plot of state.plots) {
+      if (!plot.unlocked) continue;
+      const row = document.createElement('div');
+      row.className = 'farm-feed-plot-row';
+      const detail = document.createElement('span');
+      if (!plot.cropId || plot.plantedAt === null) {
+        detail.textContent = `Plot ${plot.id + 1} · Empty`;
+        const select = document.createElement('select');
+        select.setAttribute('aria-label', `Crop for plot ${plot.id + 1}`);
+        for (const crop of CROP_CATALOG) {
+          const option = document.createElement('option');
+          option.value = crop.id;
+          option.textContent = crop.name;
+          select.appendChild(option);
+        }
+        const plant = document.createElement('button');
+        plant.type = 'button';
+        plant.className = 'daily-secondary-btn';
+        plant.textContent = 'Plant';
+        plant.onclick = () => this.storyFarmCallbacks?.onPlant({ plotId: plot.id, cropId: select.value as CropId });
+        row.append(detail, select, plant);
+      } else {
+        const crop = getCropDefinition(plot.cropId);
+        const elapsed = Math.max(0, (state.serverNow - plot.plantedAt) / 1000);
+        const remaining = Math.max(0, Math.ceil(crop.growDurationSec - elapsed));
+        const ready = remaining === 0;
+        detail.textContent = `Plot ${plot.id + 1} · ${crop.name} · ${ready ? 'Ready' : `${remaining}s`}`;
+        if (ready) {
+          const harvest = document.createElement('button');
+          harvest.type = 'button';
+          harvest.className = 'daily-primary-btn';
+          harvest.textContent = 'Harvest';
+          harvest.onclick = () => this.storyFarmCallbacks?.onHarvest(plot.id);
+          row.append(detail, harvest);
+        } else {
+          const water = document.createElement('button');
+          water.type = 'button';
+          water.className = 'daily-secondary-btn';
+          water.textContent = 'Water';
+          water.onclick = () => this.storyFarmCallbacks?.onWater(plot.id);
+          row.append(detail, water);
+        }
+      }
+      farm.appendChild(row);
+    }
+
+    card.append(header, status, pantry, farm);
+    this.farmAndFeedEl.appendChild(card);
+  }
+
   public updateRideHud(
     stats: RideRunStats,
     multiplier: number,
@@ -1538,7 +1519,7 @@ export class UI {
     inRide: boolean,
     branchState: { visible: boolean; selectedSide: -1 | 1; leftLabel: string; rightLabel: string },
     dt = 0,
-    runMode: RunMode = 'daily',
+    runMode: RunMode = 'story',
     storyGateMeters = 0,
   ): void {
     if (this.toastTimer > 0) {
@@ -1566,17 +1547,7 @@ export class UI {
     const distMeters = Math.floor(stats.distanceMeters);
     if (runMode === 'story' && storyGateMeters > 0) {
       this.distBadge.textContent = `${distMeters} / ${storyGateMeters} m · Gate`;
-    } else {
-      let targetSuffix = ` / ${DAILY_TARGETS.bronzeMeters} m · Bronze`;
-      if (distMeters >= DAILY_TARGETS.goldMeters) {
-        targetSuffix = ' · Gold ★';
-      } else if (distMeters >= DAILY_TARGETS.silverMeters) {
-        targetSuffix = ` / ${DAILY_TARGETS.goldMeters} m · Gold`;
-      } else if (distMeters >= DAILY_TARGETS.bronzeMeters) {
-        targetSuffix = ` / ${DAILY_TARGETS.silverMeters} m · Silver`;
-      }
-      this.distBadge.textContent = `${distMeters} m${targetSuffix}`;
-    }
+    } else { this.distBadge.textContent = `${distMeters} m`; }
     this.biomeBadge.textContent = biomeLabel;
     this.biomeBadge.classList.toggle('water', isWater);
 
@@ -1896,153 +1867,6 @@ export class UI {
     slot.classList.add('pop');
   }
 
-  private buildDailyLaunchCard(): void {
-    const el = document.createElement('div');
-    el.id = 'daily-launch';
-    this.dailyLaunchEl = el;
-    this.container.appendChild(el);
-  }
-
-  public showDailyLaunchCard(
-    overview: DailyOverviewResponse,
-    onPlayDaily: () => void,
-    onVisitHomestead: () => void,
-    onSelectProfile?: (profile: DailySpeedProfileId) => void,
-    onPlayStory?: () => void,
-  ): void {
-    this.closePanel();
-    this.closePlayMenu();
-    this.dailyLaunchEl.replaceChildren();
-
-    const activeProfile = overview.speedProfile ?? 'normal';
-    const card = document.createElement('div');
-    card.className = 'daily-launch-card';
-
-    const meta = document.createElement('div');
-    meta.className = 'daily-meta-line';
-    meta.textContent = `${overview.spec.dateLabel} · Daily #${overview.spec.routeNumber} · ${overview.spec.routeTitle}`;
-
-    const title = document.createElement('h1');
-    title.className = 'daily-launch-title';
-    title.textContent = 'REDSTONE RAILS';
-
-    const desc = document.createElement('p');
-    desc.className = 'daily-launch-desc';
-    desc.textContent =
-      'Steer canyon tracks, leap broken rails, duck beams, and ride Wonderla water flumes on today’s shared daily seed.';
-
-    const attr = document.createElement('div');
-    attr.className = 'daily-attribution';
-    if (overview.snoovatarUrl) {
-      const img = document.createElement('img');
-      img.src = overview.snoovatarUrl;
-      img.alt = '';
-      img.addEventListener('error', () => {
-        img.remove();
-      });
-      attr.appendChild(img);
-    }
-    const who = overview.username ? `u/${overview.username}` : 'Guest Rider';
-    const sub = overview.subredditName ? ` · r/${overview.subredditName}` : '';
-    const whoText = document.createElement('span');
-    whoText.textContent = `${who}${sub}`;
-    attr.appendChild(whoText);
-
-    // Daily Speed Profile Picker
-    const profGroup = document.createElement('div');
-    profGroup.className = 'daily-profile-group';
-    const profLabel = document.createElement('div');
-    profLabel.className = 'daily-profile-label';
-    profLabel.textContent = `Speed Tier · ${SPEED_PROFILES[activeProfile].label} Board`;
-    const profPills = document.createElement('div');
-    profPills.className = 'daily-profile-pills';
-    for (const pid of DAILY_SPEED_PROFILE_IDS) {
-      const spec = SPEED_PROFILES[pid];
-      const pill = document.createElement('button');
-      pill.type = 'button';
-      pill.className = `daily-profile-pill ${activeProfile === pid ? 'active' : ''}`;
-      pill.innerHTML = `<span>${spec.label.replace('Daily ', '')}</span><span class="daily-profile-sub">${spec.startSpeed}–${spec.capSpeed} m/s</span>`;
-      pill.onclick = () => {
-        onSelectProfile?.(pid);
-      };
-      profPills.appendChild(pill);
-    }
-    profGroup.append(profLabel, profPills);
-
-    const stats = document.createElement('div');
-    stats.className = 'daily-stats-strip';
-    const addCell = (label: string, val: string) => {
-      const cell = document.createElement('div');
-      cell.className = 'daily-stat-cell';
-      const l = document.createElement('span');
-      l.className = 'daily-stat-label';
-      l.textContent = label;
-      const v = document.createElement('strong');
-      v.className = 'daily-stat-value';
-      v.textContent = val;
-      cell.append(l, v);
-      return cell;
-    };
-    const sep1 = document.createElement('div');
-    sep1.className = 'daily-stat-sep';
-    const sep2 = document.createElement('div');
-    sep2.className = 'daily-stat-sep';
-    stats.append(
-      addCell('Streak', `${overview.streak}d`),
-      sep1,
-      addCell("Today's Best", overview.dailyBestScore > 0 ? `${overview.dailyBestScore.toLocaleString()} pts` : '—'),
-      sep2,
-      addCell('Gold Goal', `${overview.spec.targets.goldMeters} m`),
-    );
-
-    const playBtn = document.createElement('button');
-    playBtn.type = 'button';
-    playBtn.className = 'daily-primary-btn';
-    playBtn.textContent = overview.playedToday
-      ? `Play ${SPEED_PROFILES[activeProfile].label} Again`
-      : `Play ${SPEED_PROFILES[activeProfile].label}`;
-    playBtn.onclick = () => {
-      this.closeDailyLaunchCard();
-      onPlayDaily();
-    };
-
-    const storyBtn = document.createElement('button');
-    storyBtn.type = 'button';
-    storyBtn.className = 'daily-secondary-btn';
-    storyBtn.style.borderColor = '#fbbf24';
-    storyBtn.style.color = '#fde68a';
-    const curLv = this.cachedAccount?.story.currentLevel ?? 0;
-    const curSpec = getStoryLevelSpec(curLv);
-    storyBtn.textContent = `Story Mode · Lv ${curLv} ${curSpec.name}`;
-    storyBtn.onclick = () => {
-      this.closeDailyLaunchCard();
-      onPlayStory?.();
-    };
-
-    const homeBtn = document.createElement('button');
-    homeBtn.type = 'button';
-    homeBtn.className = 'daily-secondary-btn';
-    homeBtn.textContent = 'Visit Homestead & Farm';
-    homeBtn.onclick = () => {
-      this.closeDailyLaunchCard();
-      onVisitHomestead();
-    };
-
-    card.append(meta, title, desc, attr, profGroup, stats, playBtn);
-    if (onPlayStory) card.appendChild(storyBtn);
-    card.appendChild(homeBtn);
-    this.dailyLaunchEl.appendChild(card);
-    this.dailyLaunchEl.classList.add('open');
-  }
-
-  public closeDailyLaunchCard(): void {
-    this.dailyLaunchEl.classList.remove('open');
-  }
-
-  public isDailyLaunchOpen(): boolean {
-    return this.dailyLaunchEl.classList.contains('open');
-  }
-
   private buildRideContextHint(): void {
     const el = document.createElement('div');
     el.id = 'ride-context-hint';
@@ -2061,291 +1885,33 @@ export class UI {
     this.rideContextHintEl.classList.add('visible');
   }
 
-  public showExpeditionResults(
-    summary: ExpeditionSummary,
-    dailyResult: DailySubmitResponse | null,
-    overview: DailyOverviewResponse,
-    callbacks: {
-      onPlayAgain: () => void;
-      onReturnHome: () => void;
-      onShareComment: () => Promise<DailyCommentResponse>;
-      onSubscribeSubreddit: () => Promise<SubscribeSubredditResponse>;
-    },
-  ): void {
-    this.closePlayMenu();
-    this.closeDailyLaunchCard();
-    this.setRideContextHint(null);
-    this.returnHome = callbacks.onReturnHome;
-    this.completionPanel.replaceChildren();
-
-    const isCrash = summary.endReason === 'collision';
-    const spec = overview.spec ?? getDailyChallengeSpec();
-    const activeProfile = dailyResult?.speedProfile ?? overview.speedProfile ?? 'normal';
-    const profileLabel = SPEED_PROFILES[activeProfile].label;
-    const scoreShown = dailyResult?.validatedScore ?? summary.score;
-    const distShown = dailyResult?.validatedDistance ?? summary.distanceMeters;
-    const medal = dailyResult?.medal ?? computeDailyMedal(distShown, scoreShown);
-    const streakShown = dailyResult?.streak ?? overview.streak;
-    const newBest = Boolean(dailyResult?.newBest);
-    const rankShown = dailyResult?.userRank ?? overview.userRank;
-    const ridersShown = dailyResult?.totalRidersToday ?? overview.totalRidersToday;
-    const leaderboard = dailyResult?.leaderboard ?? overview.leaderboard;
-
-    const card = document.createElement('div');
-    card.className = `daily-result-card ${isCrash ? 'crash' : ''}`;
-
-    const routeLine = document.createElement('div');
-    routeLine.className = 'daily-meta-line';
-    routeLine.textContent = `Daily #${spec.routeNumber} · ${profileLabel} · ${spec.routeTitle} · ${spec.dateLabel}`;
-
-    const title = document.createElement('h2');
-    title.textContent = isCrash ? 'DERAILED' : 'DAILY RUN COMPLETE';
-    title.style.cssText = `margin:0;color:${isCrash ? '#fca5a5' : '#6ee7b7'};font-size:20px;font-weight:900;`;
-
-    let crashBanner: HTMLElement | null = null;
-    if (isCrash) {
-      crashBanner = document.createElement('div');
-      crashBanner.className = 'daily-crash-banner';
-      crashBanner.textContent = summary.hitObstacleLabel || 'You hit a canyon hazard.';
-    }
-
-    const medalRow = document.createElement('div');
-    medalRow.className = 'daily-medal-row';
-    const medalLeft = document.createElement('span');
-    medalLeft.className = `daily-medal-title ${medal}`;
-    medalLeft.textContent = `${formatMedalLabel(medal)}${newBest ? ' · New Daily Best' : ''}`;
-    const medalRight = document.createElement('span');
-    medalRight.style.cssText = 'font-size:13px;font-weight:700;color:#cbd5e1;';
-    const rankText = rankShown && ridersShown > 0 ? `Rank #${rankShown}/${ridersShown} · ` : '';
-    medalRight.textContent = `${rankText}${streakShown}d streak`;
-    medalRow.append(medalLeft, medalRight);
-
-    const rows: Array<[string, string]> = [
-      ['Speed Profile', profileLabel],
-      ['Validated Score', `${scoreShown.toLocaleString()} pts`],
-      ['Distance', `${distShown.toLocaleString()} m`],
-      ['Run Loot', `+${summary.goldCollected} Gold · +${summary.diamondsCollected} ◆`],
-      ['Shards & Treasures', `+${summary.shardsCollected} Shards · +${summary.treasuresCollected} Treasures`],
-      ['Water Flumes & Combo', `${summary.waterSectionsCleared} flumes · ${summary.maxCombo}x max`],
-      ['Vault Totals', `${summary.permanentGoldAfter.toLocaleString()} Gold · ${summary.permanentDiamondsAfter.toLocaleString()} ◆`],
+  public showStoryLevelComplete(summary: StoryLevelCompletionSummary, callbacks: {
+    onNextLevel: () => void; onFarmAndFeed: () => void; onStartNewStory: () => void;
+  }): void {
+    this.closePlayMenu(); this.setRideContextHint(null); this.completionPanel.replaceChildren();
+    const card = document.createElement('div'); card.className = 'daily-result-card'; card.style.borderColor = '#34d399';
+    const meta = document.createElement('div'); meta.className = 'daily-meta-line'; meta.textContent = `LEVEL ${summary.level} COMPLETE`;
+    const title = document.createElement('h2'); title.textContent = `${summary.levelName} · Gate Unlocked!`; title.style.cssText = 'margin:0;color:#fffaf0;font-size:20px;font-weight:900;';
+    const mins = Math.floor(summary.elapsedSec / 60); const secs = (summary.elapsedSec % 60).toFixed(1).padStart(4, '0');
+    const rows: Array<[string,string]> = [
+      ['Clear time', `${mins}:${secs}`],
+      ['Keys', summary.keysRequired === 0 ? 'Training complete' : `${summary.keysCollected} / ${summary.keysRequired}`],
+      ['Coins', `+${summary.goldCollected} gold · +${summary.diamondsCollected} ◆`],
     ];
-
-    const list = document.createElement('div');
-    list.style.cssText = 'display:grid;grid-template-columns:1fr auto;gap:7px 12px;padding:12px;background:#ffffff0d;border-radius:10px;font-size:13px;font-variant-numeric:tabular-nums;';
-    for (const [name, value] of rows) {
-      const a = document.createElement('span');
-      a.style.color = '#94a3b8';
-      a.textContent = name;
-      const b = document.createElement('strong');
-      b.style.color = '#f8fafc';
-      b.textContent = value;
-      list.append(a, b);
-    }
-
-    card.append(routeLine, title);
-    if (crashBanner) card.appendChild(crashBanner);
-    card.append(medalRow, list);
-
-    if (leaderboard.length > 0) {
-      const lb = document.createElement('div');
-      lb.className = 'daily-lb';
-      const head = document.createElement('div');
-      head.className = 'daily-lb-head';
-      head.innerHTML = `<span>Today's ${profileLabel} Top 5</span><span>Score · Dist</span>`;
-      lb.appendChild(head);
-
-      leaderboard.forEach((entry, idx) => {
-        const row = document.createElement('div');
-        const isMe =
-          (overview.username && entry.username === overview.username) ||
-          (!overview.username && entry.username.startsWith('You'));
-        row.className = `daily-lb-row ${isMe ? 'me' : ''}`;
-        const left = document.createElement('span');
-        left.textContent = `#${idx + 1} ${entry.username}`;
-        const right = document.createElement('span');
-        right.textContent = `${entry.score.toLocaleString()} · ${entry.distanceMeters} m`;
-        row.append(left, right);
-        lb.appendChild(row);
-      });
-      card.appendChild(lb);
-    }
-
-    const feedback = document.createElement('div');
-    feedback.className = 'daily-feedback-msg';
-
-    const actions = document.createElement('div');
-    actions.className = 'daily-result-actions';
-
-    const playAgainBtn = document.createElement('button');
-    playAgainBtn.type = 'button';
-    playAgainBtn.className = 'daily-primary-btn';
-    playAgainBtn.textContent = 'Play Daily Again';
-    playAgainBtn.onclick = () => {
-      this.hideCompletion();
-      callbacks.onPlayAgain();
-    };
-    actions.appendChild(playAgainBtn);
-
-    const socialRow = document.createElement('div');
-    socialRow.className = 'daily-result-row';
-
-    const shareBtn = document.createElement('button');
-    shareBtn.type = 'button';
-    shareBtn.className = 'daily-secondary-btn';
-    shareBtn.textContent = 'Share to Comments';
-    shareBtn.onclick = async () => {
-      shareBtn.disabled = true;
-      shareBtn.textContent = 'Posting...';
-      const res = await callbacks.onShareComment();
-      feedback.style.color = res.ok ? '#6ee7b7' : '#fcd34d';
-      feedback.textContent = res.message;
-      shareBtn.textContent = res.ok ? 'Shared!' : 'Share to Comments';
-      if (!res.ok) shareBtn.disabled = false;
-    };
-    socialRow.appendChild(shareBtn);
-
-    if (overview.subredditName) {
-      const joinBtn = document.createElement('button');
-      joinBtn.type = 'button';
-      joinBtn.className = 'daily-secondary-btn';
-      joinBtn.textContent = `Join r/${overview.subredditName}`;
-      joinBtn.onclick = async () => {
-        joinBtn.disabled = true;
-        const res = await callbacks.onSubscribeSubreddit();
-        feedback.style.color = res.ok ? '#6ee7b7' : '#fcd34d';
-        feedback.textContent = res.message;
-        if (res.ok) joinBtn.textContent = 'Joined Community';
-        else joinBtn.disabled = false;
-      };
-      socialRow.appendChild(joinBtn);
-    }
-
-    const homeBtn = document.createElement('button');
-    homeBtn.type = 'button';
-    homeBtn.className = 'daily-secondary-btn';
-    homeBtn.textContent = 'Visit Homestead';
-    homeBtn.onclick = () => this.returnHome?.();
-
-    actions.append(socialRow, homeBtn, feedback);
-    card.appendChild(actions);
-
-    this.completionPanel.appendChild(card);
-    this.completionPanel.style.display = 'flex';
-  }
-
-  public showStoryLevelComplete(
-    summary: StoryLevelCompletionSummary,
-    callbacks: {
-      onNextLevel: () => void;
-      onReplayLevel: () => void;
-      onOpenStoryMap: () => void;
-      onReturnHome: () => void;
-    },
-  ): void {
-    this.closePlayMenu();
-    this.closeDailyLaunchCard();
-    this.setRideContextHint(null);
-    this.returnHome = callbacks.onReturnHome;
-    this.completionPanel.replaceChildren();
-
-    const card = document.createElement('div');
-    card.className = 'daily-result-card';
-    card.style.borderColor = '#34d399';
-
-    const meta = document.createElement('div');
-    meta.className = 'daily-meta-line';
-    meta.style.color = '#6ee7b7';
-    meta.textContent = `STORY LEVEL ${summary.level} CLEARED`;
-
-    const title = document.createElement('h2');
-    title.textContent = `${summary.levelName} · Gate Unlocked!`;
-    title.style.cssText = 'margin:0;color:#fffaf0;font-size:20px;font-weight:900;';
-
-    const mins = Math.floor(summary.elapsedSec / 60);
-    const secs = (summary.elapsedSec % 60).toFixed(1).padStart(4, '0');
-    const timeStr = `${mins}:${secs}`;
-
-    const rows: Array<[string, string]> = [
-      ['Clear Time', timeStr],
-      ['Keys Collected', summary.keysRequired === 0 ? 'Training Complete' : `${summary.keysCollected} / ${summary.keysRequired}`],
-      ['Gate Distance', `${summary.distanceMeters.toLocaleString()} m`],
-      ['Best Level Distance', `${summary.bestDistanceForLevel.toLocaleString()} m`],
-      ['Coins Earned', `+${summary.goldCollected} Gold · +${summary.diamondsCollected} ◆`],
-    ];
-
-    const list = document.createElement('div');
-    list.style.cssText = 'display:grid;grid-template-columns:1fr auto;gap:7px 12px;padding:12px;background:#ffffff0d;border-radius:10px;font-size:13px;font-variant-numeric:tabular-nums;';
-    for (const [name, value] of rows) {
-      const a = document.createElement('span');
-      a.style.color = '#94a3b8';
-      a.textContent = name;
-      const b = document.createElement('strong');
-      b.style.color = '#f8fafc';
-      b.textContent = value;
-      list.append(a, b);
-    }
-
-    const actions = document.createElement('div');
-    actions.className = 'daily-result-actions';
-
-    if (summary.nextLevel !== null) {
-      const nextSpec = getStoryLevelSpec(summary.nextLevel);
-      const nextBtn = document.createElement('button');
-      nextBtn.type = 'button';
-      nextBtn.className = 'daily-primary-btn';
-      nextBtn.textContent = `Play Level ${summary.nextLevel}: ${nextSpec.name}`;
-      nextBtn.onclick = () => {
-        this.hideCompletion();
-        callbacks.onNextLevel();
-      };
-      actions.appendChild(nextBtn);
-    }
-
-    const rowBtns = document.createElement('div');
-    rowBtns.className = 'daily-result-row';
-
-    const replayBtn = document.createElement('button');
-    replayBtn.type = 'button';
-    replayBtn.className = 'daily-secondary-btn';
-    replayBtn.textContent = 'Replay Level';
-    replayBtn.onclick = () => {
-      this.hideCompletion();
-      callbacks.onReplayLevel();
-    };
-
-    const mapBtn = document.createElement('button');
-    mapBtn.type = 'button';
-    mapBtn.className = 'daily-secondary-btn';
-    mapBtn.textContent = 'Chapter Map';
-    mapBtn.onclick = () => {
-      this.hideCompletion();
-      callbacks.onOpenStoryMap();
-    };
-    rowBtns.append(replayBtn, mapBtn);
-
-    const homeBtn = document.createElement('button');
-    homeBtn.type = 'button';
-    homeBtn.className = 'daily-secondary-btn';
-    homeBtn.textContent = 'Visit Homestead';
-    homeBtn.onclick = () => this.returnHome?.();
-
-    actions.append(rowBtns, homeBtn);
+    const list = document.createElement('div'); list.style.cssText = 'display:grid;grid-template-columns:1fr auto;gap:7px 12px;padding:12px;background:#ffffff0d;border-radius:10px;font-size:13px;';
+    for (const [label,value] of rows) { const a=document.createElement('span'); a.textContent=label; const b=document.createElement('strong'); b.textContent=value; list.append(a,b); }
+    const actions = document.createElement('div'); actions.className = 'daily-result-actions';
+    const feed = document.createElement('button'); feed.type='button'; feed.className='daily-secondary-btn'; feed.textContent='Farm and Feed'; feed.onclick=()=>{this.hideCompletion();callbacks.onFarmAndFeed();};
+    const next = document.createElement('button'); next.type='button'; next.className='daily-primary-btn';
+    if (summary.nextLevel !== null) { next.textContent='Next level'; next.onclick=()=>{this.hideCompletion();callbacks.onNextLevel();}; }
+    else { next.textContent='Start a new story'; next.onclick=()=>{this.hideCompletion();callbacks.onStartNewStory();}; }
+    actions.append(feed,next);
     if (summary.nextLevel === null) {
-      const credits = document.createElement('div');
-      credits.className = 'story-credits-box';
-      const cTitle = document.createElement('div');
-      cTitle.className = 'story-credits-title';
-      cTitle.textContent = STORY_SCRIPT.gateScene.creditsTitle;
-      const cSub = document.createElement('div');
-      cSub.className = 'story-credits-sub';
-      cSub.textContent = STORY_SCRIPT.gateScene.creditsSubtitle;
-      credits.append(cTitle, cSub);
-      card.append(meta, title, credits, list, actions);
-    } else {
-      card.append(meta, title, list, actions);
-    }
-    this.completionPanel.appendChild(card);
-    this.completionPanel.style.display = 'flex';
+      const credits=document.createElement('div'); credits.className='story-credits-box';
+      const ct=document.createElement('div'); ct.className='story-credits-title'; ct.textContent=STORY_SCRIPT.gateScene.creditsTitle;
+      const cs=document.createElement('div'); cs.className='story-credits-sub'; cs.textContent=STORY_SCRIPT.gateScene.creditsSubtitle; credits.append(ct,cs); card.append(meta,title,credits,list,actions);
+    } else card.append(meta,title,list,actions);
+    this.completionPanel.appendChild(card); this.completionPanel.style.display='flex';
   }
 
   public showStoryGateMissed(
@@ -2360,13 +1926,10 @@ export class UI {
     callbacks: {
       onRetryCheckpoint: () => void;
       onRestartLevel: () => void;
-      onReturnHome: () => void;
     },
   ): void {
     this.closePlayMenu();
-    this.closeDailyLaunchCard();
     this.setRideContextHint(null);
-    this.returnHome = callbacks.onReturnHome;
     this.completionPanel.replaceChildren();
 
     const missing = Math.max(1, info.keysRequired - info.keysCollected);
@@ -2410,13 +1973,7 @@ export class UI {
       callbacks.onRestartLevel();
     };
 
-    const homeBtn = document.createElement('button');
-    homeBtn.type = 'button';
-    homeBtn.className = 'daily-secondary-btn';
-    homeBtn.textContent = 'Visit Homestead';
-    homeBtn.onclick = () => this.returnHome?.();
-
-    actions.append(restartBtn, homeBtn);
+    actions.appendChild(restartBtn);
     card.append(meta, title, msg, actions);
     this.completionPanel.appendChild(card);
     this.completionPanel.style.display = 'flex';
@@ -2424,7 +1981,6 @@ export class UI {
 
   public hideCompletion(): void {
     this.completionPanel.style.display = 'none';
-    this.returnHome = null;
   }
 
   public isCompletionOpen(): boolean {
@@ -2613,6 +2169,7 @@ export class UI {
   }
 
   public openPanel(type: PanelType): void {
+    this.settingsReturnToStory = type === 'settings' && this.activePanel === 'story';
     this.closePanel();
     this.closePlayMenu();
     this.activePanel = type;
@@ -2627,13 +2184,13 @@ export class UI {
       const btn = document.getElementById('btn-build-cart');
       if (btn) btn.onclick = () => this.closePanel();
       const shopBtn = document.getElementById('btn-open-shop-from-workshop');
-      if (shopBtn) shopBtn.onclick = () => this.menuCallbacks?.onOpenShop();
+      if (shopBtn) shopBtn.onclick = () => this.closePanel();
     } else if (type === 'storage') {
       panel.style.display = 'block';
       const btn = document.getElementById('btn-close-storage');
       if (btn) btn.onclick = () => this.closePanel();
       const colBtn = document.getElementById('btn-open-collections-from-chest');
-      if (colBtn) colBtn.onclick = () => this.menuCallbacks?.onOpenCollections();
+      if (colBtn) colBtn.onclick = () => this.closePanel();
     } else if (type === 'shop') {
       panel.classList.add('open');
       if (this.cachedAccount) this.renderShopPanel(this.cachedAccount);
@@ -2669,7 +2226,7 @@ export class UI {
   }
 
   public isPanelOpen(): boolean {
-    return this.activePanel !== null || this.isPlayMenuOpen() || this.isCompletionOpen() || this.isDailyLaunchOpen();
+    return this.activePanel !== null || this.isPlayMenuOpen() || this.isCompletionOpen() || this.farmAndFeedEl.classList.contains('open');
   }
 
   private renderMissions(): void {
@@ -2727,7 +2284,6 @@ export class UI {
     this.interactHint.remove();
     this.sideRideBtn.remove();
     this.playMenuEl.remove();
-    this.dailyLaunchEl.remove();
     this.rideContextHintEl.remove();
     this.hazardPromptEl.remove();
     this.hazardClearRingEl.remove();

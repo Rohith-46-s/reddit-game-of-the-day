@@ -285,3 +285,11 @@ The Devvit create command encountered an invalid existing authentication token; 
 - Browser availability check found no Playwright, Puppeteer or Chromium executable. No before/after screenshots or pixel check were captured; no live Reddit, mobile-device or physical-device playtest was done.
 
 
+
+
+## V2 — Story-only flow (current work)
+
+- V2 reworks the splash and active client navigation around rescuing Fern, with an intro on each open, a single current-level card, server-backed Farm and Feed, story-only pause controls, five settings and a v6 save migration for `autoEat`. Level completion shows time, keys and coins; the final level includes credits and a server restart action for a new Level 0 story. Reddit post/menu copy uses the rescue story.
+- Daily client launch/result/profile UI was removed from the active UI and core flow. Daily server routes, post data contract, tests and story server validation remain untouched; `dailySpeedProfile` stays in save normalization for backward compatibility. `dailyClient.ts` is currently unreferenced by client code.
+- **Validation:** `npm run type-check`, `npm run lint`, `npm test` (10 Node + 35 Vitest), and `npm run build` pass. Browser interaction remains unverified.
+- **Known limits:** browser automation and Chromium are unavailable, so the V2 story flow has not been visually or interactively verified. No screenshot, physical-device or Reddit playtest coverage is claimed. Preserve pre-existing untracked `.kilo/` and `reference_image/` directories.

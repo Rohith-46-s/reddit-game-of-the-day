@@ -162,17 +162,17 @@ describe('M3 Story Characters, Script & Cutscenes', () => {
     cage.dispose();
   });
 
-  it('migrates save schema to v5 with story.introSeen defaulting false and preserved true', () => {
-    expect(SAVE_SCHEMA_VERSION).toBe(5);
+  it('migrates save schema to v6 while preserving story.introSeen compatibility', () => {
+    expect(SAVE_SCHEMA_VERSION).toBe(6);
     const fresh = createDefaultSaveData();
-    expect(fresh.version).toBe(5);
+    expect(fresh.version).toBe(6);
     expect(fresh.story.introSeen).toBe(false);
 
     const legacyV4 = sanitizeSaveData({
       version: 4,
       story: { highestUnlockedLevel: 2, currentLevel: 2, completedLevels: [0, 1] },
     });
-    expect(legacyV4.version).toBe(5);
+    expect(legacyV4.version).toBe(6);
     expect(legacyV4.story.introSeen).toBe(false);
     expect(legacyV4.story.highestUnlockedLevel).toBe(2);
 
